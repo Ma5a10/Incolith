@@ -85,10 +85,10 @@ function pong(n: int): int {
     let (_s2, _f2, prog2, sema2) = analyze_source(mutual_src);
     let out = compile_and_verify(&prog2, &sema2.model)
         .expect("mutually recursive functions should compile and verify cleanly");
-    assert!(out.ir.contains("define i32 @__ky_fn_ping(i32"));
-    assert!(out.ir.contains("define i32 @__ky_fn_pong(i32"));
-    assert!(out.ir.contains("call i32 @__ky_fn_pong"));
-    assert!(out.ir.contains("call i32 @__ky_fn_ping"));
+    assert!(out.ir.contains("define i32 @__ky_f4_ping(i32"));
+    assert!(out.ir.contains("define i32 @__ky_f4_pong(i32"));
+    assert!(out.ir.contains("call i32 @__ky_f4_pong"));
+    assert!(out.ir.contains("call i32 @__ky_f4_ping"));
 }
 
 /// Verifies default arguments: literals, globals, calls, earlier-param references, and nested safety.

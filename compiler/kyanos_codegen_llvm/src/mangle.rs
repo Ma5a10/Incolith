@@ -4,7 +4,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Deterministic LLVM symbol name mangling for single-module MVP code generation.
+//! Deterministic, collision-free LLVM symbol name mangling using length-prefixed identifiers.
 
 /// Unmangled entry point function name expected by the native linker and JIT runner.
 pub const MAIN_FN: &str = "main";
@@ -17,49 +17,61 @@ pub const MODULE_INIT_DONE_GLOBAL: &str = "__kyanos_module_init_done";
 
 /// Returns the LLVM symbol name for a top-level Kyanos function.
 ///
-/// Preserves `"main"` as the entry point while prefixing all other functions with `__ky_fn_`
-/// to prevent collisions with C runtime and system library symbols.
+/// Preserves `"main"` as the entry point while encoding all other functions with
+/// length-prefixed `__ky_f<len>_<name>` to prevent symbol collisions.
 #[inline]
 pub fn mangle_function(name: &str) -> String {
     if name == MAIN_FN {
         MAIN_FN.to_string()
     } else {
-        format!("__ky_fn_{name}")
+        format!("__ky_f{}_{name}", name.len())
     }
 }
 
 /// Returns the LLVM global variable symbol name for a module-level `let` or `const` binding.
 #[inline]
 pub fn mangle_global(name: &str) -> String {
-    format!("__ky_global_{name}")
+    format!("__ky_g{}_{name}", name.len())
 }
 
 /// Returns the named LLVM struct type identifier for a Kyanos `struct` declaration.
 #[inline]
 pub fn mangle_struct_type(struct_name: &str) -> String {
-    format!("__ky_struct_{struct_name}")
+    format!("__ky_s{}_{struct_name}", struct_name.len())
 }
 
 /// Returns the LLVM symbol name for a `struct` constructor (`void(ptr %this, ...)`).
 #[inline]
 pub fn mangle_struct_ctor(struct_name: &str) -> String {
-    format!("__ky_struct_{struct_name}__ctor")
+    format!("__ky_s{}_{struct_name}_c", struct_name.len())
 }
 
 /// Returns the LLVM symbol name for a `struct` instance method (`Ret(ptr %this, ...)`).
 #[inline]
 pub fn mangle_struct_method(struct_name: &str, method_name: &str) -> String {
-    format!("__ky_struct_{struct_name}__{method_name}")
+    format!(
+        "__ky_s{}_{struct_name}_m{}_{method_name}",
+        struct_name.len(),
+        method_name.len()
+    )
 }
 
 /// Returns the LLVM symbol name for a `struct` static method.
 #[inline]
 pub fn mangle_struct_static_method(struct_name: &str, method_name: &str) -> String {
-    format!("__ky_struct_{struct_name}__static__{method_name}")
+    format!(
+        "__ky_s{}_{struct_name}_sm{}_{method_name}",
+        struct_name.len(),
+        method_name.len()
+    )
 }
 
 /// Returns the LLVM global variable symbol name for a `struct` static field.
 #[inline]
 pub fn mangle_struct_static_field(struct_name: &str, field_name: &str) -> String {
-    format!("__ky_struct_{struct_name}__static__{field_name}")
+    format!(
+        "__ky_s{}_{struct_name}_sf{}_{field_name}",
+        struct_name.len(),
+        field_name.len()
+    )
 }

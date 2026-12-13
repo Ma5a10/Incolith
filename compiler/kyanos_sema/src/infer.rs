@@ -125,6 +125,14 @@ impl InferContext {
         }
     }
 
+    /// Finds the Union-Find root representative of `var` without path compression.
+    pub fn find_readonly(&self, mut var: InferVarId) -> InferVarId {
+        while let InferNode::Link(parent) = self.nodes[var.as_usize()] {
+            var = parent;
+        }
+        var
+    }
+
     /// Resolves top-level inference links without descending into compound type arguments.
     pub fn resolve_shallow(&mut self, types: &TypeInterner, ty: TyId) -> TyId {
         if ty.is_dummy() {
@@ -139,6 +147,28 @@ impl InferContext {
                         self.var_ty_ids[root.as_usize()]
                     }
                     InferNode::Link(_) => unreachable!("find() always returns a non-link root"),
+                }
+            }
+            _ => ty,
+        }
+    }
+
+    /// Resolves top-level inference links without mutating union-find links.
+    pub fn resolve_shallow_readonly(&self, types: &TypeInterner, ty: TyId) -> TyId {
+        if ty.is_dummy() {
+            return ty;
+        }
+        match types.get(ty) {
+            Ty::IntLiteral(var) | Ty::TypeVar(var) => {
+                let root = self.find_readonly(*var);
+                match &self.nodes[root.as_usize()] {
+                    InferNode::Resolved(resolved) => *resolved,
+                    InferNode::IntLiteral { .. } | InferNode::TypeVar { .. } => {
+                        self.var_ty_ids[root.as_usize()]
+                    }
+                    InferNode::Link(_) => {
+                        unreachable!("find_readonly() always returns a non-link root")
+                    }
                 }
             }
             _ => ty,

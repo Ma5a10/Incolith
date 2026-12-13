@@ -52,10 +52,10 @@ function nested_if(a: int, b: int): int {
         .expect("if/else functions should verify cleanly");
     let classify_ir = ir_out
         .ir
-        .split("define i32 @__ky_fn_classify")
+        .split("define i32 @__ky_f8_classify")
         .nth(1)
         .and_then(|rest| rest.split("\n}").next())
-        .expect("IR should define `__ky_fn_classify`");
+        .expect("IR should define `__ky_f8_classify`");
     assert!(
         !classify_ir.contains("if_merge:"),
         "all-returning if/else in `classify` should omit `if_merge`:\n{classify_ir}"

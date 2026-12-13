@@ -2963,31 +2963,51 @@ impl<'a, 'b> Resolver<'a, 'b> {
                     return None;
                 }
 
-                let new_depth = max_args_depth(self.types, &type_args);
+                // Exact `(symbol, type_args)` match on the active stack is a definite infinite cycle.
                 if let Some(pos) = active_stack.iter().position(|(prev_sym, prev_args)| {
-                    *prev_sym == symbol
-                        && (*prev_args == type_args
-                            || new_depth >= max_args_depth(self.types, prev_args))
+                    *prev_sym == symbol && prev_args == &type_args
                 }) {
-                    let mut names: Vec<String> = active_stack[pos..]
-                        .iter()
-                        .map(|(s, args)| {
-                            let ty_disp = self.types.intern_named(*s, args.clone());
-                            self.types.format_ty(ty_disp, self.symbols)
-                        })
-                        .collect();
-                    let cur_disp = self.types.intern_named(symbol, type_args);
-                    names.push(self.types.format_ty(cur_disp, self.symbols));
-                    return Some(names);
+                    return Some(self.format_value_cycle(&active_stack[pos..], symbol, &type_args));
                 }
 
-                if active_stack.len() >= 64 {
-                    let mut names: Vec<String> = active_stack
-                        .iter()
-                        .map(|(s, _)| self.symbols.get(*s).name.clone())
-                        .collect();
-                    names.push(self.symbols.get(symbol).name.clone());
-                    return Some(names);
+                // Detect unbounded polymorphic expansion (e.g. `PolyInf<T> { next: PolyInf<PolyInf<T>> }`)
+                // by requiring repeated strictly-increasing argument depth for the same nominal symbol,
+                // rather than rejecting finite instantiations like `Option<B>` -> `B` -> `Option<C>`.
+                const MAX_POLYMORPHIC_GROWTH_STEPS: usize = 6;
+                const MAX_VALUE_TYPE_DEPTH: usize = 128;
+
+                let new_depth = max_args_depth(self.types, &type_args);
+                let mut growth_steps = 0usize;
+                let mut max_seen_depth: Option<usize> = None;
+                let mut first_pos: Option<usize> = None;
+                for (idx, (prev_sym, prev_args)) in active_stack.iter().enumerate() {
+                    if *prev_sym == symbol {
+                        let d = max_args_depth(self.types, prev_args);
+                        if first_pos.is_none() {
+                            first_pos = Some(idx);
+                        }
+                        match max_seen_depth {
+                            Some(prev_max) if d > prev_max => {
+                                growth_steps += 1;
+                                max_seen_depth = Some(d);
+                            }
+                            None => max_seen_depth = Some(d),
+                            _ => {}
+                        }
+                    }
+                }
+                if let (Some(pos), Some(prev_max)) = (first_pos, max_seen_depth) {
+                    if new_depth > prev_max && growth_steps + 1 >= MAX_POLYMORPHIC_GROWTH_STEPS {
+                        return Some(self.format_value_cycle(
+                            &active_stack[pos..],
+                            symbol,
+                            &type_args,
+                        ));
+                    }
+                }
+
+                if active_stack.len() >= MAX_VALUE_TYPE_DEPTH {
+                    return Some(self.format_value_cycle(active_stack, symbol, &type_args));
                 }
 
                 active_stack.push(key.clone());
@@ -3010,6 +3030,25 @@ impl<'a, 'b> Resolver<'a, 'b> {
             | Ty::TypeVar(_)
             | Ty::Error => None,
         }
+    }
+
+    /// Formats a value-type recursion chain for `E2004` diagnostics.
+    fn format_value_cycle(
+        &mut self,
+        slice: &[(SymbolId, Vec<TyId>)],
+        end_sym: SymbolId,
+        end_args: &[TyId],
+    ) -> Vec<String> {
+        let mut names: Vec<String> = slice
+            .iter()
+            .map(|(s, args)| {
+                let ty_disp = self.types.intern_named(*s, args.clone());
+                self.types.format_ty(ty_disp, self.symbols)
+            })
+            .collect();
+        let cur_disp = self.types.intern_named(end_sym, end_args.to_vec());
+        names.push(self.types.format_ty(cur_disp, self.symbols));
+        names
     }
 }
 
@@ -3160,7 +3199,9 @@ fn ty_depth(types: &TypeInterner, ty_id: TyId, depth: usize) -> usize {
         return 0;
     }
     match types.get(ty_id) {
-        Ty::FixedArray { elem, .. } => 1 + ty_depth(types, *elem, depth + 1),
+        Ty::Pointer { elem, .. } | Ty::Reference { elem, .. } | Ty::FixedArray { elem, .. } => {
+            1 + ty_depth(types, *elem, depth + 1)
+        }
         Ty::Tuple(elems) => {
             1 + elems
                 .iter()

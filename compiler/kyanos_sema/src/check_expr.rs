@@ -17,7 +17,7 @@ use kyanos_ast::{
 use crate::check_stmt::Pass3Checker;
 use crate::diagnostic;
 use crate::model::Resolution;
-use crate::resolve::{resolve_type_args_in_scope, substitute_type};
+use crate::resolve::{int_range, resolve_type_args_in_scope, substitute_type};
 use crate::subtype::{self, CastCheck};
 use crate::symbol::{BindingKind, SymbolId, SymbolKind};
 use crate::types::{FunctionTy, PrimitiveTy, Ty, TyId};
@@ -243,7 +243,14 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             },
             ExprKind::Ident(ident) => self.synth_ident(expr, ident),
             ExprKind::This => {
-                if let Some(owner) = self.state.owner_type {
+                if self.state.in_default_arg {
+                    self.diagnostics.push(diagnostic::invalid_self_or_super(
+                        self.file_id,
+                        expr.span,
+                        "`this` cannot be used in a default parameter expression",
+                    ));
+                    self.types.error()
+                } else if let Some(owner) = self.state.owner_type {
                     if owner.is_static {
                         self.diagnostics.push(diagnostic::invalid_self_or_super(
                             self.file_id,
@@ -264,10 +271,15 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 }
             }
             ExprKind::Super => {
+                let message = if self.state.in_default_arg {
+                    "`super` cannot be used in a default parameter expression"
+                } else {
+                    "`super` can only be used as a constructor call `super(...)` or member prefix `super.member`"
+                };
                 self.diagnostics.push(diagnostic::invalid_self_or_super(
                     self.file_id,
                     expr.span,
-                    "`super` can only be used as a constructor call `super(...)` or member prefix `super.member`",
+                    message,
                 ));
                 self.types.error()
             }
@@ -363,6 +375,10 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
 
     /// Resolves a standalone identifier expression and triggers on-demand inference if needed.
     fn synth_ident(&mut self, expr: &'ast Expr, ident: &kyanos_ast::Ident) -> TyId {
+        if let Some(err_ty) = self.check_forbidden_default_param_ident(ident) {
+            self.module.set_resolution(expr.id, Resolution::Error);
+            return err_ty;
+        }
         let Some(sym_id) = self
             .symbols
             .lookup(self.state.current_scope, ident.as_str())
@@ -552,8 +568,8 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
 
     /// Validates an increment/decrement operand for assignability, mutability, and numeric type.
     fn check_inc_dec_target(&mut self, span: Span, target: &'ast Expr, op_str: &str) -> TyId {
-        let mut_res = self.check_lvalue_mutable(target);
         let t = self.synth_expr(target);
+        let mut_res = self.check_lvalue_mutable(target);
         match mut_res {
             Ok(true) => {}
             Ok(false) => {
@@ -596,8 +612,8 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         target: &'ast Expr,
         expected: Option<TyId>,
     ) -> TyId {
-        let mut_res = self.check_lvalue_mutable(target);
         let target_ty = self.synth_expr(target);
+        let mut_res = self.check_lvalue_mutable(target);
         let is_mutable = match mut_res {
             Ok(m) => m,
             Err(LvalueError::Immutable(_)) => false,
@@ -898,12 +914,12 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         target: &'ast Expr,
         value: &'ast Expr,
     ) -> TyId {
-        let mut_res = self.check_lvalue_mutable(target);
         let lhs_ty = if op == AssignOp::Assign {
             self.synth_lvalue_write_type(target)
         } else {
             self.synth_expr(target)
         };
+        let mut_res = self.check_lvalue_mutable(target);
 
         match mut_res {
             Ok(true) => {}
@@ -1051,51 +1067,49 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             is_optional: false,
         } = &target.kind
         {
-            if let Some(resolved) = self.resolve_member_access(target, recv, property) {
-                if let SymbolKind::Accessor {
-                    setter: Some(setter_id),
-                    ..
-                } = self.symbols.get(resolved.symbol).kind
-                {
-                    let param_ty = self.symbols.get(setter_id).ty.and_then(|sig_id| {
-                        if let Ty::Function(f) = self.types.get(sig_id) {
-                            f.params.first().map(|p| p.ty)
-                        } else {
-                            None
-                        }
-                    });
-                    if let Some(raw_ty) = param_ty {
-                        let sub_ty = subtype::substitute_owner_type_args(
-                            self.types,
-                            self.symbols,
-                            resolved.owner,
-                            &resolved.owner_type_args,
-                            raw_ty,
-                        );
-                        return self.record_node_type(target.id, sub_ty);
+            let Some(resolved) = self.resolve_member_access(target, recv, property) else {
+                return self.record_node_type(target.id, self.types.error());
+            };
+            if let SymbolKind::Accessor {
+                setter: Some(setter_id),
+                ..
+            } = self.symbols.get(resolved.symbol).kind
+            {
+                self.module
+                    .set_resolution(target.id, Resolution::Member(resolved.symbol));
+                let param_ty = self.symbols.get(setter_id).ty.and_then(|sig_id| {
+                    if let Ty::Function(f) = self.types.get(sig_id) {
+                        f.params.first().map(|p| p.ty)
+                    } else {
+                        None
                     }
+                });
+                if let Some(raw_ty) = param_ty {
+                    let sub_ty = subtype::substitute_owner_type_args(
+                        self.types,
+                        self.symbols,
+                        resolved.owner,
+                        &resolved.owner_type_args,
+                        raw_ty,
+                    );
+                    return self.record_node_type(target.id, sub_ty);
                 }
             }
+            let ty = self.finish_member_synth(target, property, resolved);
+            return self.record_node_type(target.id, ty);
         }
         self.synth_expr(target)
     }
 
-    /// Checks whether `expr` is a valid lvalue and returns `Ok(true)` if mutable, `Ok(false)` if immutable.
-    fn check_lvalue_mutable(&mut self, expr: &'ast Expr) -> Result<bool, LvalueError> {
+    /// Checks whether a pre-synthesized `expr` is a valid lvalue and returns `Ok(true)` if mutable.
+    fn check_lvalue_mutable(&self, expr: &'ast Expr) -> Result<bool, LvalueError> {
         match &expr.kind {
             ExprKind::Parenthesized(inner) => self.check_lvalue_mutable(inner),
             ExprKind::This => Ok(true),
-            ExprKind::Ident(ident) => {
-                let Some(sym_id) = self
-                    .symbols
-                    .lookup(self.state.current_scope, ident.as_str())
-                else {
-                    return Ok(true);
-                };
-                match &self.symbols.get(sym_id).kind {
+            ExprKind::Ident(_) => match self.module.resolution(expr.id) {
+                Some(Resolution::Symbol(sym_id)) => match &self.symbols.get(sym_id).kind {
                     SymbolKind::Variable { binding, .. } => match binding {
-                        BindingKind::Const => Ok(false),
-                        BindingKind::Using => Ok(false),
+                        BindingKind::Const | BindingKind::Using => Ok(false),
                         BindingKind::Let | BindingKind::Param | BindingKind::RestParam => {
                             let is_const_ref = self.symbols.get(sym_id).ty.is_some_and(|ty| {
                                 matches!(self.types.get(ty), Ty::Reference { is_const: true, .. })
@@ -1105,29 +1119,32 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                     },
                     SymbolKind::ExternVar { is_const, .. } => Ok(!*is_const),
                     _ => Err(LvalueError::NotAssignable),
-                }
-            }
+                },
+                Some(Resolution::EnumVariant(_)) => Err(LvalueError::NotAssignable),
+                Some(Resolution::Error) | None => Ok(true),
+                _ => Err(LvalueError::NotAssignable),
+            },
             ExprKind::Member {
                 target: recv,
-                property,
                 is_optional: false,
+                ..
             } => {
-                let prop_name = member_prop_name(property);
                 // Static member target (`Type.staticField`).
-                if let ExprKind::Ident(id) = &recv.kind {
-                    if let Some(sym_id) = self.symbols.lookup(self.state.current_scope, id.as_str())
-                    {
-                        if matches!(
-                            self.symbols.get(sym_id).kind,
-                            SymbolKind::Struct { .. }
-                                | SymbolKind::Class { .. }
-                                | SymbolKind::Enum { .. }
-                        ) {
-                            let Some(member_id) = self.symbols.lookup_member(sym_id, prop_name)
-                            else {
-                                return Ok(true);
-                            };
-                            return match &self.symbols.get(member_id).kind {
+                let is_static_type_ns = matches!(recv.kind, ExprKind::Ident(_))
+                    && matches!(
+                        self.module.resolution(recv.id),
+                        Some(Resolution::Symbol(sym_id))
+                            if matches!(
+                                self.symbols.get(sym_id).kind,
+                                SymbolKind::Struct { .. }
+                                    | SymbolKind::Class { .. }
+                                    | SymbolKind::Enum { .. }
+                            )
+                    );
+                if is_static_type_ns {
+                    return match self.module.resolution(expr.id) {
+                        Some(Resolution::Member(member_id)) => {
+                            match &self.symbols.get(member_id).kind {
                                 SymbolKind::Field { is_readonly, .. } => Ok(!*is_readonly),
                                 SymbolKind::Accessor { setter, .. } => {
                                     if setter.is_some() {
@@ -1139,27 +1156,30 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                                     }
                                 }
                                 _ => Err(LvalueError::NotAssignable),
-                            };
+                            }
                         }
-                    }
+                        Some(Resolution::EnumVariant(_)) => Err(LvalueError::NotAssignable),
+                        _ => Ok(true),
+                    };
                 }
 
-                let recv_ty = self.synth_expr(recv);
-                let recv_res = self.state.infer.resolve_shallow(self.types, recv_ty);
+                let Some(recv_ty) = self.module.node_type(recv.id) else {
+                    return Ok(true);
+                };
+                let recv_res = self
+                    .state
+                    .infer
+                    .resolve_shallow_readonly(self.types, recv_ty);
                 if self.types.is_error(recv_res) {
                     return Ok(true);
                 }
-                let Some(resolved) = subtype::lookup_instance_member(
-                    self.types,
-                    self.symbols,
-                    self.prelude,
-                    recv_res,
-                    prop_name,
-                ) else {
-                    return Ok(true);
+                let member_sym = match self.module.resolution(expr.id) {
+                    Some(Resolution::Member(sym_id)) => sym_id,
+                    Some(Resolution::EnumVariant(_)) => return Err(LvalueError::NotAssignable),
+                    _ => return Ok(true),
                 };
 
-                match &self.symbols.get(resolved.symbol).kind {
+                match &self.symbols.get(member_sym).kind {
                     SymbolKind::Field { is_readonly, .. } => {
                         let in_ctor_on_this = self.state.owner_type.is_some_and(|o| {
                             o.is_constructor && matches!(recv.kind, ExprKind::This)
@@ -1197,8 +1217,13 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 is_optional: false,
                 ..
             } => {
-                let recv_ty = self.synth_expr(recv);
-                let recv_res = self.state.infer.resolve_shallow(self.types, recv_ty);
+                let Some(recv_ty) = self.module.node_type(recv.id) else {
+                    return Ok(true);
+                };
+                let recv_res = self
+                    .state
+                    .infer
+                    .resolve_shallow_readonly(self.types, recv_ty);
                 if self.types.is_error(recv_res) {
                     return Ok(true);
                 }
@@ -1215,8 +1240,13 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 op: PrefixUnaryOp::Deref,
                 target: ptr,
             } => {
-                let ptr_ty = self.synth_expr(ptr);
-                let ptr_res = self.state.infer.resolve_shallow(self.types, ptr_ty);
+                let Some(ptr_ty) = self.module.node_type(ptr.id) else {
+                    return Ok(true);
+                };
+                let ptr_res = self
+                    .state
+                    .infer
+                    .resolve_shallow_readonly(self.types, ptr_ty);
                 match self.types.get(ptr_res) {
                     Ty::Pointer { is_const, .. } | Ty::Reference { is_const, .. } => Ok(!*is_const),
                     _ => Ok(true),
@@ -1278,46 +1308,67 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             return to_ty;
         }
 
-        // If `from_ty` is an unconstrained `{integer}`, bind it when casting to numeric/char/enum/ptr,
-        // or resolve `{integer}` before checking `Object` boxing.
-        if let Some((_, constraint)) = self.state.infer.is_int_literal(self.types, from_ty) {
-            match self.types.get(to_ty) {
+        // Handle `{integer}` source expressions without destructively unifying non-literal variables
+        // onto `to_ty`, while supporting truncating direct literals and `MustBeInt` -> `float` casts.
+        if self
+            .state
+            .infer
+            .is_int_literal(self.types, from_ty)
+            .is_some()
+        {
+            let direct_lit = direct_int_literal_value(inner);
+            match self.types.get(to_ty).clone() {
                 Ty::Primitive(p) if p.is_numeric() => {
-                    if p.is_float() && constraint == crate::infer::IntConstraint::MustBeInt {
-                        let from_str = self.types.format_ty(from_ty, self.symbols);
-                        let to_str = self.types.format_ty(to_ty, self.symbols);
-                        self.diagnostics.push(diagnostic::invalid_cast_or_operator(
-                            self.file_id,
-                            expr.span,
-                            format!("Cannot cast `{}` to `{}`", from_str, to_str),
-                        ));
-                        return to_ty;
+                    if p.is_integer() {
+                        if let Some(val) = direct_lit {
+                            self.bind_direct_int_cast_source(from_ty, val, p, inner.span);
+                        }
                     }
-                    let _ = self.state.infer.unify(
-                        self.types,
-                        self.symbols,
-                        self.diagnostics,
-                        self.file_id,
-                        self.options.pointer_width,
-                        from_ty,
-                        to_ty,
-                        expr.span,
-                    );
                     return to_ty;
                 }
                 Ty::Primitive(PrimitiveTy::Char) => {
-                    let u32_ty = self.types.u32();
-                    let _ = self.state.infer.unify(
-                        self.types,
-                        self.symbols,
-                        self.diagnostics,
-                        self.file_id,
-                        self.options.pointer_width,
-                        from_ty,
-                        u32_ty,
-                        expr.span,
-                    );
+                    if direct_lit.is_some() {
+                        let u32_ty = self.types.u32();
+                        let _ = self.state.infer.unify(
+                            self.types,
+                            self.symbols,
+                            self.diagnostics,
+                            self.file_id,
+                            self.options.pointer_width,
+                            from_ty,
+                            u32_ty,
+                            inner.span,
+                        );
+                    } else {
+                        self.state.infer.require_integer(
+                            self.types,
+                            self.symbols,
+                            self.diagnostics,
+                            self.file_id,
+                            from_ty,
+                            inner.span,
+                            "`char` cast",
+                        );
+                    }
                     return to_ty;
+                }
+                Ty::Named { symbol, .. } => {
+                    if let Some(tag_prim) = subtype::numeric_enum_tag_type(self.symbols, symbol) {
+                        if let Some(val) = direct_lit {
+                            self.bind_direct_int_cast_source(from_ty, val, tag_prim, inner.span);
+                        } else {
+                            self.state.infer.require_integer(
+                                self.types,
+                                self.symbols,
+                                self.diagnostics,
+                                self.file_id,
+                                from_ty,
+                                inner.span,
+                                "enum cast",
+                            );
+                        }
+                        return to_ty;
+                    }
                 }
                 Ty::Pointer { .. } | Ty::Primitive(PrimitiveTy::Rawptr) => {
                     let usize_ty = self.types.usize();
@@ -1329,7 +1380,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                         self.options.pointer_width,
                         from_ty,
                         usize_ty,
-                        expr.span,
+                        inner.span,
                     );
                     return to_ty;
                 }
@@ -1369,6 +1420,39 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         }
     }
 
+    /// Binds a direct integer literal cast source to `preferred` when in range, or a fitting wider integer type for truncation.
+    fn bind_direct_int_cast_source(
+        &mut self,
+        from_ty: TyId,
+        val: i128,
+        preferred: PrimitiveTy,
+        span: Span,
+    ) {
+        let (min_v, max_v) = int_range(preferred, self.options.pointer_width);
+        let src_prim = if val >= min_v && val <= max_v {
+            preferred
+        } else if val >= i32::MIN as i128 && val <= i32::MAX as i128 {
+            PrimitiveTy::I32
+        } else if val >= i64::MIN as i128 && val <= i64::MAX as i128 {
+            PrimitiveTy::I64
+        } else if val >= 0 && val <= u64::MAX as i128 {
+            PrimitiveTy::U64
+        } else {
+            PrimitiveTy::I64
+        };
+        let src_ty = self.types.primitive(src_prim);
+        let _ = self.state.infer.unify(
+            self.types,
+            self.symbols,
+            self.diagnostics,
+            self.file_id,
+            self.options.pointer_width,
+            from_ty,
+            src_ty,
+            span,
+        );
+    }
+
     /// Resolves and checks a member access `target.property` (static, enum, or instance).
     fn synth_member(
         &mut self,
@@ -1379,7 +1463,16 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         let Some(resolved) = self.resolve_member_access(expr, target, property) else {
             return self.types.error();
         };
+        self.finish_member_synth(expr, property, resolved)
+    }
 
+    /// Records resolution and returns the instantiated member type from a pre-resolved member lookup.
+    fn finish_member_synth(
+        &mut self,
+        expr: &'ast Expr,
+        property: &MemberProperty,
+        resolved: subtype::ResolvedMember,
+    ) -> TyId {
         let prop_name = member_prop_name(property);
         let sym_kind = self.symbols.get(resolved.symbol).kind.clone();
         match sym_kind {
@@ -1471,6 +1564,14 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
 
         // `super.member`
         if matches!(target.kind, ExprKind::Super) {
+            if self.state.in_default_arg {
+                self.diagnostics.push(diagnostic::invalid_self_or_super(
+                    self.file_id,
+                    target.span,
+                    "`super` cannot be used in a default parameter expression",
+                ));
+                return None;
+            }
             let Some(owner) = self.state.owner_type else {
                 self.diagnostics.push(diagnostic::invalid_self_or_super(
                     self.file_id,
@@ -1518,6 +1619,9 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
 
         // Static / Enum variant access `TypeName.member`.
         if let ExprKind::Ident(id) = &target.kind {
+            if self.check_forbidden_default_param_ident(id).is_some() {
+                return None;
+            }
             if let Some(sym_id) = self.symbols.lookup(self.state.current_scope, id.as_str()) {
                 let is_type_ns = matches!(
                     self.symbols.get(sym_id).kind,
@@ -1817,6 +1921,17 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         callee: &'ast Expr,
         args: &'ast [Argument],
     ) -> TyId {
+        if self.state.in_default_arg {
+            self.diagnostics.push(diagnostic::invalid_self_or_super(
+                self.file_id,
+                expr.span,
+                "`super(...)` cannot be used in a default parameter expression",
+            ));
+            for arg in args {
+                self.synth_expr(&arg.expr);
+            }
+            return self.types.error();
+        }
         let Some(owner) = self.state.owner_type else {
             self.diagnostics.push(diagnostic::invalid_self_or_super(
                 self.file_id,
@@ -2290,7 +2405,9 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                             self.check_expr(val_expr, field_ty);
                         }
                         None => {
-                            if let Some(local_sym) =
+                            if self.check_forbidden_default_param_ident(name).is_some() {
+                                // `E3001` already emitted for self/forward parameter reference.
+                            } else if let Some(local_sym) =
                                 self.symbols.lookup(self.state.current_scope, f_name)
                             {
                                 self.module.set_span_symbol(name.span, local_sym);
@@ -2523,5 +2640,27 @@ fn is_null_literal(expr: &Expr) -> bool {
         ExprKind::Literal(lit) => matches!(lit.kind, LiteralKind::Null),
         ExprKind::Parenthesized(inner) => is_null_literal(inner),
         _ => false,
+    }
+}
+
+/// Returns the integer value if `expr` (ignoring parentheses) is a direct positive or negated integer literal.
+fn direct_int_literal_value(expr: &Expr) -> Option<i128> {
+    match &expr.kind {
+        ExprKind::Parenthesized(inner) => direct_int_literal_value(inner),
+        ExprKind::Literal(lit) => match &lit.kind {
+            LiteralKind::Integer(int_lit) => Some(int_lit.value as i128),
+            _ => None,
+        },
+        ExprKind::UnaryPrefix {
+            op: PrefixUnaryOp::Minus,
+            target,
+        } => match &target.kind {
+            ExprKind::Literal(lit) => match &lit.kind {
+                LiteralKind::Integer(int_lit) => (int_lit.value as i128).checked_neg(),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
     }
 }

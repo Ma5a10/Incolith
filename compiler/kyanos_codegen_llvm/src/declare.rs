@@ -373,6 +373,16 @@ fn declare_function<'ctx, 'a>(
         }
     };
 
+    if func.name.as_str() == mangle::MAIN_FN
+        && (!fn_ty.params.is_empty()
+            || (fn_ty.ret != ctx.model.types.i32() && fn_ty.ret != ctx.model.types.void()))
+    {
+        return Err(CodegenError::unsupported(
+            "entry point `main` in codegen MVP must take no parameters and return `int` or `void`",
+            decl.span,
+        ));
+    }
+
     let llvm_fn_ty = ctx.types.lower_function_type(&fn_ty, decl.span)?;
     let mangled = mangle::mangle_function(func.name.as_str());
     let fn_val = ctx.module.add_function(&mangled, llvm_fn_ty, None);

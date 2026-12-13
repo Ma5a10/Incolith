@@ -1976,6 +1976,12 @@ pub(crate) fn eval_call_args_with_defaults<'ctx>(
             .iter()
             .map(|&sym_id| (sym_id, ctx.locals.remove(&sym_id)))
             .collect();
+        // Default parameter expressions belong to the callee's signature scope and must not
+        // observe the caller's `this_slot` if a bug/edge case leaks `ExprKind::This`.
+        let saved_this_slot = ctx
+            .current_fn
+            .as_mut()
+            .and_then(|state| state.this_slot.take());
 
         let fill_res = (|| -> Result<bool, CodegenError> {
             for (idx, val) in arg_vals.iter().copied().enumerate() {
@@ -2052,6 +2058,9 @@ pub(crate) fn eval_call_args_with_defaults<'ctx>(
                     ctx.locals.remove(&sym_id);
                 }
             }
+        }
+        if let Some(state) = ctx.current_fn.as_mut() {
+            state.this_slot = saved_this_slot;
         }
         if !fill_res? {
             return Ok(None);

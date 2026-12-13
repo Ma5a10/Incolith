@@ -259,6 +259,10 @@ enum EnumSelf { Leaf, Node(EnumSelf) }
 struct Wrap<T> { val: T; }
 struct BadWrap { w: Wrap<BadWrap>; }
 struct PolyInf<T> { next: PolyInf<PolyInf<T>>; }
+struct MutPolyA<T> { b: MutPolyB<Wrap<T>>; }
+struct MutPolyB<T> { a: MutPolyA<T>; }
+struct InfPtr<T> { val: T; next: InfPtr<*T>; }
+struct ConcretePoly { p: PolyInf<int>; }
 "#;
     let out = run_sema(neg_src);
     let rec_count = out
@@ -266,12 +270,21 @@ struct PolyInf<T> { next: PolyInf<PolyInf<T>>; }
         .iter()
         .filter(|d| d.code == Some(SemaErrorCode::RecursiveValueType.as_str()))
         .count();
-    // DirectSelf, OptSelf, ArraySelf, TupleSelf, AnonSelf, MutA, MutB, EnumSelf, BadWrap, PolyInf = 10
-    assert_eq!(rec_count, 10, "diagnostics: {:?}", out.diagnostics());
+    // DirectSelf, OptSelf, ArraySelf, TupleSelf, AnonSelf, MutA, MutB, EnumSelf,
+    // BadWrap, PolyInf, MutPolyA, MutPolyB, InfPtr, ConcretePoly = 14
+    assert_eq!(rec_count, 14, "diagnostics: {:?}", out.diagnostics());
 
     let pos_src = r#"
 struct Wrap<T> { val: T; }
+struct Pair<A, B> { first: A; second: B; }
 struct GoodWrap { w: Wrap<Wrap<int>>; }
+struct OptChainA { x: Option<OptChainB>; }
+struct OptChainB { y: Option<OptChainC>; }
+struct OptChainC { z: int; }
+struct GrowingFiniteA { x: Wrap<GrowingFiniteB>; }
+struct GrowingFiniteB { y: Wrap<Wrap<int>>; }
+struct MultiParamA { x: Pair<MultiParamB, int>; }
+struct MultiParamB { y: Pair<int, Pair<int, int>>; }
 struct PtrNode { next: *PtrNode; }
 struct ArrNode { children: ArrNode[]; }
 struct MapNode { map: Map<string, MapNode>; }

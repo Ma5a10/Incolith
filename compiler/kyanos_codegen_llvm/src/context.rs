@@ -439,16 +439,22 @@ impl<'ctx, 'a> CodegenCtx<'ctx, 'a> {
     }
 }
 
+/// Returns the [`PointerWidth`] matching the current host process architecture.
+#[inline]
+pub(crate) const fn host_pointer_width() -> PointerWidth {
+    if std::mem::size_of::<usize>() == 8 {
+        PointerWidth::Bits64
+    } else {
+        PointerWidth::Bits32
+    }
+}
+
 /// Configures the LLVM [`Module`] triple and data layout and returns the active [`TargetData`].
 fn configure_module_target_data(
     module: &Module<'_>,
     pointer_width: PointerWidth,
 ) -> Result<TargetData, CodegenError> {
-    let host_width = if std::mem::size_of::<usize>() == 8 {
-        PointerWidth::Bits64
-    } else {
-        PointerWidth::Bits32
-    };
+    let host_width = host_pointer_width();
 
     if pointer_width == host_width {
         crate::jit::init_native_target()?;

@@ -353,25 +353,37 @@ fn test_symbol_mangling_conventions() {
     assert_eq!(MODULE_INIT_DONE_GLOBAL, "__kyanos_module_init_done");
 
     assert_eq!(mangle_function("main"), "main");
-    assert_eq!(mangle_function("fib"), "__ky_fn_fib");
-    assert_eq!(mangle_global("count"), "__ky_global_count");
-    assert_eq!(mangle_struct_type("Point"), "__ky_struct_Point");
-    assert_eq!(mangle_struct_ctor("Point"), "__ky_struct_Point__ctor");
-    assert_eq!(
-        mangle_struct_method("Point", "len"),
-        "__ky_struct_Point__len"
-    );
+    assert_eq!(mangle_function("fib"), "__ky_f3_fib");
+    assert_eq!(mangle_global("count"), "__ky_g5_count");
+    assert_eq!(mangle_struct_type("Point"), "__ky_s5_Point");
+    assert_eq!(mangle_struct_ctor("Point"), "__ky_s5_Point_c");
+    assert_eq!(mangle_struct_method("Point", "len"), "__ky_s5_Point_m3_len");
     assert_eq!(
         mangle_struct_static_method("Point", "zero"),
-        "__ky_struct_Point__static__zero"
+        "__ky_s5_Point_sm4_zero"
     );
     assert_eq!(
         mangle_struct_static_field("Config", "count"),
-        "__ky_struct_Config__static__count"
+        "__ky_s6_Config_sf5_count"
     );
+
+    // Ensure collision-prone names map to distinct LLVM symbols.
+    assert_ne!(
+        mangle_struct_ctor("Foo"),
+        mangle_struct_method("Foo", "ctor")
+    );
+    assert_ne!(
+        mangle_struct_static_method("Foo", "bar"),
+        mangle_struct_method("Foo", "static__bar")
+    );
+    assert_ne!(
+        mangle_struct_static_method("A", "b"),
+        mangle_struct_method("A__static", "b")
+    );
+    assert_ne!(mangle_function("main"), mangle_global("main"));
 }
 
-/// Verifies that `CodeGenerator::describe_type` lowers a concrete `struct` type to `%__ky_struct_...`.
+/// Verifies that `CodeGenerator::describe_type` lowers a concrete `struct` type to `%__ky_s<len>_...`.
 #[test]
 fn test_describe_concrete_struct_type() {
     let src = r#"
@@ -392,5 +404,48 @@ struct Vec2 {
         .describe_type(vec_ty, &sema_out.model)
         .expect("concrete struct type lowering should succeed");
     assert_eq!(desc.kind, LoweredTypeKind::Basic);
-    assert_eq!(desc.llvm_ir, "%__ky_struct_Vec2 = type { double, double }");
+    assert_eq!(desc.llvm_ir, "%__ky_s4_Vec2 = type { double, double }");
+}
+
+/// Verifies that non-C-ABI `main` signatures fail cleanly with `E6001` in MVP codegen.
+#[test]
+fn test_invalid_main_signature_emits_e6001() {
+    for src in [
+        "function main(x: int): int { return x; }\n",
+        "function main(): double { return 1.0; }\n",
+    ] {
+        let (_sources, fid, program, sema_out) = analyze_source(src);
+        let err = compile_to_ir(&program, &sema_out.model)
+            .expect_err("invalid `main` signature should fail with E6001");
+        assert_eq!(err.code, CodegenErrorCode::UnsupportedFeature);
+        assert_eq!(err.file_id, Some(fid));
+        assert!(err.span.is_some_and(|s| !s.is_dummy()));
+    }
+}
+
+/// Verifies that `with_jit` rejects pointer widths that differ from the host with `E6005`.
+#[test]
+fn test_with_jit_rejects_mismatched_pointer_width_with_e6005() {
+    let mismatched_width = if std::mem::size_of::<usize>() == 8 {
+        PointerWidth::Bits32
+    } else {
+        PointerWidth::Bits64
+    };
+    let src = "function answer(): int { return 42; }\n";
+    let (_sources, fid, program, sema_out) = analyze_source(src);
+    let cg =
+        CodeGenerator::with_options(CodegenOptions::new().with_pointer_width(mismatched_width));
+
+    // IR compilation for non-host pointer widths must still succeed.
+    cg.compile_and_verify(&program, &sema_out.model)
+        .expect("cross-width IR verification should remain enabled");
+
+    // JIT execution must be rejected before instantiating an ExecutionEngine.
+    let err = cg
+        .with_jit(&program, &sema_out.model, |_jit| -> Result<(), _> {
+            panic!("JIT closure must not be invoked when pointer width mismatches host");
+        })
+        .expect_err("with_jit with non-host pointer width must fail with E6005");
+    assert_eq!(err.code, CodegenErrorCode::JitExecutionFailed);
+    assert_eq!(err.file_id, Some(fid));
 }

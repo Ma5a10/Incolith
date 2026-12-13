@@ -377,6 +377,40 @@ function cast_pointers(addr: size_t): size_t {
         .expect("explicit cast JIT execution should succeed");
 }
 
+/// Verifies JIT execution of truncating direct literal casts, `MustBeInt -> double` casts, and non-destructive `{integer}` variable casts.
+#[test]
+fn test_cast_integer_inference_and_truncation() {
+    let src = r#"
+function test_casts(): int {
+    let b: byte = 300 as byte;
+    let shift = 1 << 4;
+    let d: double = shift as double;
+    let s_i: int = shift;
+
+    let x = 10;
+    let xb: byte = x as byte;
+    let xn: int = x;
+
+    let y = 65;
+    let yc: char = y as char;
+    let yi: int = y;
+
+    return (b as int) + (d as int) + s_i + (xb as int) + xn + (yc as int) + yi;
+}
+"#;
+    let (_sources, _fid, program, sema_out) = analyze_source(src);
+    CodeGenerator::new()
+        .with_jit(&program, &sema_out.model, |jit| {
+            // SAFETY: `test_casts` returns `i32`.
+            unsafe {
+                // 44 + 16 + 16 + 10 + 10 + 65 + 65 = 226.
+                assert_eq!(jit.call_0::<i32>("test_casts")?, 226);
+            }
+            Ok(())
+        })
+        .expect("truncating literal and non-destructive integer cast JIT should succeed");
+}
+
 /// Verifies `&x`, `*ptr` read/write, `&T` reference parameters, `null`, and pointer `==`/`!=`.
 #[test]
 fn test_pointers_references_and_null() {

@@ -28,6 +28,7 @@ use crate::symbol::{
     Visibility,
 };
 use crate::types::{Ty, TyId, TypeInterner};
+use crate::SemaErrorCode;
 use crate::SemaOptions;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +74,8 @@ pub(crate) struct FnCheckState {
     pub ret_mode: ReturnMode,
     pub loop_depth: usize,
     pub labels: Vec<ActiveLabel>,
+    pub in_default_arg: bool,
+    pub forbidden_default_params: HashSet<String>,
 }
 
 impl FnCheckState {
@@ -86,6 +89,8 @@ impl FnCheckState {
             ret_mode: ReturnMode::TopLevel,
             loop_depth: 0,
             labels: Vec::new(),
+            in_default_arg: false,
+            forbidden_default_params: HashSet::new(),
         }
     }
 }
@@ -625,10 +630,8 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 err_ty
             }
             Some(CheckState::Unchecked) => {
-                let saved = std::mem::replace(
-                    &mut self.state,
-                    FnCheckState::top_level(self.root_scope),
-                );
+                let saved =
+                    std::mem::replace(&mut self.state, FnCheckState::top_level(self.root_scope));
                 self.check_callable_body(sym_id);
                 self.state = saved;
 
@@ -659,21 +662,20 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             } else {
                 sym_span
             };
-            self.diagnostics.push(diagnostic::cannot_infer_without_context(
-                self.file_id,
-                report_span,
-                format!("Cannot infer type of `{}` due to cyclic initializer", name),
-            ));
+            self.diagnostics
+                .push(diagnostic::cannot_infer_without_context(
+                    self.file_id,
+                    report_span,
+                    format!("Cannot infer type of `{}` due to cyclic initializer", name),
+                ));
             let err_ty = self.types.error();
             self.symbols.get_mut(sym_id).ty = Some(err_ty);
             return err_ty;
         }
 
         if self.field_inits.contains_key(&sym_id) {
-            let saved = std::mem::replace(
-                &mut self.state,
-                FnCheckState::top_level(self.root_scope),
-            );
+            let saved =
+                std::mem::replace(&mut self.state, FnCheckState::top_level(self.root_scope));
             self.check_field_init(sym_id);
             self.state = saved;
             return self
@@ -684,10 +686,8 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         }
 
         if let Some(&var_init) = self.top_level_var_inits.get(&sym_id) {
-            let saved = std::mem::replace(
-                &mut self.state,
-                FnCheckState::top_level(self.root_scope),
-            );
+            let saved =
+                std::mem::replace(&mut self.state, FnCheckState::top_level(self.root_scope));
             self.state = FnCheckState::top_level(self.root_scope);
             self.check_top_level_var_decl(var_init.decl, var_init.modifier);
             self.finalize_current_scope();
@@ -720,6 +720,8 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             ret_mode: ReturnMode::TopLevel,
             loop_depth: 0,
             labels: Vec::new(),
+            in_default_arg: false,
+            forbidden_default_params: HashSet::new(),
         };
 
         let existing_ty = self.symbols.get(field_id).ty;
@@ -781,18 +783,15 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             ret_mode,
             loop_depth: 0,
             labels: Vec::new(),
+            in_default_arg: false,
+            forbidden_default_params: HashSet::new(),
         };
 
-        // Check default parameter expressions against resolved parameter types.
-        if let Some(sig_id) = fn_sig {
-            let param_tys: Vec<TyId> = match self.types.get(sig_id) {
-                Ty::Function(f) => f.params.iter().map(|p| p.ty).collect(),
-                _ => Vec::new(),
-            };
-            for (param, p_ty) in entry.params.iter().zip(param_tys.into_iter()) {
-                if let Some(def_expr) = &param.default {
-                    self.check_expr(def_expr, p_ty);
-                }
+        // Check default parameter expressions in a progressive scope exposing only preceding
+        // parameters (`params[0..idx]`), with `this`/`super` and self/forward params disallowed.
+        if entry.params.iter().any(|p| p.default.is_some()) {
+            if let Some(sig_id) = fn_sig {
+                self.check_default_param_exprs(sym_id, sig_id, entry);
             }
         }
 
@@ -826,6 +825,100 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         self.fn_states.insert(sym_id, CheckState::Done);
     }
 
+    /// Type-checks default parameter expressions using a progressive scope that exposes only preceding parameters.
+    fn check_default_param_exprs(
+        &mut self,
+        sym_id: SymbolId,
+        sig_id: TyId,
+        entry: FnBodyEntry<'ast>,
+    ) {
+        let param_tys: Vec<TyId> = match self.types.get(sig_id) {
+            Ty::Function(f) => f.params.iter().map(|p| p.ty).collect(),
+            _ => Vec::new(),
+        };
+        let param_syms: Vec<SymbolId> = match &self.symbols.get(sym_id).kind {
+            SymbolKind::Function { params, .. }
+            | SymbolKind::Method { params, .. }
+            | SymbolKind::Constructor { params, .. }
+            | SymbolKind::AccessorFunc { params, .. } => params.clone(),
+            _ => Vec::new(),
+        };
+
+        let parent_scope = self
+            .symbols
+            .scope(entry.body_scope)
+            .parent
+            .unwrap_or(self.root_scope);
+        let default_scope = self
+            .symbols
+            .create_scope(ScopeKind::Block, Some(parent_scope));
+
+        let saved_scope = self.state.current_scope;
+        let saved_owner_type = self.state.owner_type;
+        self.state.current_scope = default_scope;
+        self.state.owner_type = None;
+        self.state.in_default_arg = true;
+
+        for (idx, (param, p_ty)) in entry.params.iter().zip(param_tys).enumerate() {
+            if let Some(def_expr) = &param.default {
+                self.state.forbidden_default_params.clear();
+                for &psym in param_syms.get(idx..).unwrap_or(&[]) {
+                    let pname = &self.symbols.get(psym).name;
+                    if pname != "<pattern>"
+                        && self.symbols.lookup_local(default_scope, pname).is_none()
+                    {
+                        self.state.forbidden_default_params.insert(pname.clone());
+                    }
+                }
+                self.check_expr(def_expr, p_ty);
+            }
+
+            if let BindingTarget::Ident(ident) = &param.target {
+                if let Some(&psym) = param_syms.get(idx) {
+                    if self.symbols.get(psym).name == ident.as_str() {
+                        let _ = self
+                            .symbols
+                            .bind_existing(default_scope, ident.as_str(), psym);
+                    }
+                }
+            }
+        }
+
+        self.state.forbidden_default_params.clear();
+        self.state.in_default_arg = false;
+        self.state.owner_type = saved_owner_type;
+        self.state.current_scope = saved_scope;
+    }
+
+    /// Emits `E3001` if `ident` refers to a self or later parameter inside a default argument.
+    pub(crate) fn check_forbidden_default_param_ident(
+        &mut self,
+        ident: &kyanos_ast::Ident,
+    ) -> Option<TyId> {
+        if !self.state.in_default_arg
+            || !self.state.forbidden_default_params.contains(ident.as_str())
+        {
+            return None;
+        }
+        if self
+            .symbols
+            .lookup_local(self.state.current_scope, ident.as_str())
+            .is_some()
+        {
+            return None;
+        }
+        self.diagnostics.push(diagnostic::error(
+            SemaErrorCode::UseBeforeAssignment,
+            self.file_id,
+            ident.span,
+            format!(
+                "Parameter `{}` cannot be referenced in a default argument before it is declared",
+                ident.as_str()
+            ),
+        ));
+        Some(self.types.error())
+    }
+
     /// Updates `sym_id`'s `FunctionTy.ret` field in `SymbolTable`.
     fn set_callable_return_ty(&mut self, sym_id: SymbolId, new_ret: TyId) {
         let Some(sig_id) = self.symbols.get(sym_id).ty else {
@@ -848,14 +941,14 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             ),
             _ => return,
         };
-        let getter_ret = self
-            .symbols
-            .get(getter_id)
-            .ty
-            .and_then(|sig_id| match self.types.get(sig_id) {
-                Ty::Function(f) => Some(f.ret),
-                _ => None,
-            });
+        let getter_ret =
+            self.symbols
+                .get(getter_id)
+                .ty
+                .and_then(|sig_id| match self.types.get(sig_id) {
+                    Ty::Function(f) => Some(f.ret),
+                    _ => None,
+                });
         let Some(gt) = getter_ret else {
             return;
         };
@@ -1032,7 +1125,9 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                     body,
                 } => {
                     let saved_scope = self.state.current_scope;
-                    let loop_scope = self.symbols.create_scope(ScopeKind::Loop, Some(saved_scope));
+                    let loop_scope = self
+                        .symbols
+                        .create_scope(ScopeKind::Loop, Some(saved_scope));
                     self.state.current_scope = loop_scope;
 
                     if let Some(for_init) = init {
@@ -1102,12 +1197,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             }
             StmtKind::Break(b) => {
                 if let Some(label) = &b.label {
-                    if !self
-                        .state
-                        .labels
-                        .iter()
-                        .any(|l| l.name == label.as_str())
-                    {
+                    if !self.state.labels.iter().any(|l| l.name == label.as_str()) {
                         self.diagnostics.push(diagnostic::invalid_control_flow(
                             self.file_id,
                             label.span,
@@ -1124,12 +1214,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             }
             StmtKind::Continue(c) => {
                 if let Some(label) = &c.label {
-                    match self
-                        .state
-                        .labels
-                        .iter()
-                        .find(|l| l.name == label.as_str())
-                    {
+                    match self.state.labels.iter().find(|l| l.name == label.as_str()) {
                         Some(active) if active.is_loop => {}
                         Some(_) => {
                             self.diagnostics.push(diagnostic::invalid_control_flow(
@@ -1321,19 +1406,25 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                             Some(v)
                         } else if v == self.types.never() {
                             Some(p)
-                        } else if subtype::is_assignable(self.types, self.symbols, self.prelude, v, p)
-                        {
+                        } else if subtype::is_assignable(
+                            self.types,
+                            self.symbols,
+                            self.prelude,
+                            v,
+                            p,
+                        ) {
                             Some(p)
-                        } else if subtype::is_assignable(self.types, self.symbols, self.prelude, p, v)
-                        {
-                            Some(v)
-                        } else if let Some(common) = subtype::common_class_base(
+                        } else if subtype::is_assignable(
                             self.types,
                             self.symbols,
                             self.prelude,
                             p,
                             v,
                         ) {
+                            Some(v)
+                        } else if let Some(common) =
+                            subtype::common_class_base(self.types, self.symbols, self.prelude, p, v)
+                        {
                             Some(common)
                         } else if let Ok(unified) = self.state.infer.unify(
                             self.types,

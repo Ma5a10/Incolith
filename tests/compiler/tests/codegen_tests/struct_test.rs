@@ -57,10 +57,10 @@ function test_layouts(): int {
     let (_sources, _fid, program, sema_out) = analyze_source(src);
     let out = compile_and_verify(&program, &sema_out.model)
         .expect("forward-referenced, nested, self-pointer, and empty structs should verify");
-    assert!(out.ir.contains("%__ky_struct_Outer = type"));
-    assert!(out.ir.contains("%__ky_struct_Inner = type { i32, double }"));
-    assert!(out.ir.contains("%__ky_struct_Node = type { i32, ptr }"));
-    assert!(out.ir.contains("%__ky_struct_Empty = type {}"));
+    assert!(out.ir.contains("%__ky_s5_Outer = type"));
+    assert!(out.ir.contains("%__ky_s5_Inner = type { i32, double }"));
+    assert!(out.ir.contains("%__ky_s4_Node = type { i32, ptr }"));
+    assert!(out.ir.contains("%__ky_s5_Empty = type {}"));
 
     CodeGenerator::new()
         .with_jit(&program, &sema_out.model, |jit| {
@@ -425,4 +425,121 @@ fn test_unsupported_struct_features_emit_e6001() {
             .expect("E6001 for struct feature must carry a source span");
         assert!(!span.is_dummy(), "span for {label} must not be dummy");
     }
+}
+
+/// Verifies caller `this` works in explicit args, is isolated during callee default arg evaluation, and stays intact afterward.
+#[test]
+fn test_method_call_with_this_arg_and_trailing_default() {
+    let src = r#"
+struct Accum {
+    public base: int;
+
+    constructor(base: int) {
+        this.base = base;
+    }
+
+    public add_scaled(delta: int, scale: int = delta * 2): int {
+        return this.base + delta * scale;
+    }
+}
+
+struct Driver {
+    public step: int;
+
+    constructor(step: int) {
+        this.step = step;
+    }
+
+    public run(target: Accum): int {
+        return target.add_scaled(this.step) + this.step;
+    }
+}
+
+function test_main(): int {
+    let acc = new Accum(100);
+    let drv = new Driver(5);
+    return drv.run(acc);
+}
+"#;
+    let (_sources, _fid, program, sema_out) = analyze_source(src);
+    CodeGenerator::new()
+        .with_jit(&program, &sema_out.model, |jit| {
+            // SAFETY: `test_main` returns `i32`.
+            unsafe {
+                jit.run_module_init()?;
+                // `acc.add_scaled(5)`: delta=5, scale=10 => 100 + 50 = 150; `+ drv.step (5)` => 155.
+                assert_eq!(jit.call_0::<i32>("test_main")?, 155);
+            }
+            Ok(())
+        })
+        .expect("method call mixing `this.field` explicit arg and default parameter should JIT");
+}
+
+/// Verifies `ctor()`, `static__baz()`, and `A.b` vs `A__static.b` do not collide in LLVM IR or JIT.
+#[test]
+fn test_mangling_collision_prone_members_jit() {
+    let src = r#"
+struct Foo {
+    public v: int;
+    static baz: int = 7;
+
+    constructor(v: int) {
+        this.v = v;
+    }
+
+    public ctor(): int {
+        return this.v + 1;
+    }
+
+    public static baz_fn(): int {
+        return 20;
+    }
+
+    public static__baz_fn(): int {
+        return 30;
+    }
+}
+
+struct A {
+    public static b(): int {
+        return 40;
+    }
+}
+
+struct A__static {
+    public dummy: int;
+
+    public b(): int {
+        return 50;
+    }
+}
+
+function test_no_collision(): int {
+    let f = new Foo(10);
+    let a_st = A__static { dummy: 0 };
+    return f.ctor() + Foo.baz + Foo.baz_fn() + f.static__baz_fn() + A.b() + a_st.b();
+}
+"#;
+    let (_sources, _fid, program, sema_out) = analyze_source(src);
+    let out = compile_and_verify(&program, &sema_out.model)
+        .expect("collision-prone struct members should verify without LLVM symbol renaming");
+    assert!(out.ir.contains("@__ky_s3_Foo_c("));
+    assert!(out.ir.contains("@__ky_s3_Foo_m4_ctor("));
+    assert!(out.ir.contains("@__ky_s3_Foo_sf3_baz"));
+    assert!(out.ir.contains("@__ky_s3_Foo_sm6_baz_fn("));
+    assert!(out.ir.contains("@__ky_s3_Foo_m14_static__baz_fn("));
+    assert!(out.ir.contains("@__ky_s1_A_sm1_b("));
+    assert!(out.ir.contains("@__ky_s9_A__static_m1_b("));
+
+    CodeGenerator::new()
+        .with_jit(&program, &sema_out.model, |jit| {
+            // SAFETY: `test_no_collision` returns `i32`.
+            unsafe {
+                jit.run_module_init()?;
+                // 11 + 7 + 20 + 30 + 40 + 50 = 158.
+                assert_eq!(jit.call_0::<i32>("test_no_collision")?, 158);
+            }
+            Ok(())
+        })
+        .expect("collision-prone struct members should JIT without invoking wrong function");
 }

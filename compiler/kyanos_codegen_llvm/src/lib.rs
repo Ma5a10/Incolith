@@ -191,6 +191,18 @@ impl CodeGenerator {
     where
         F: FnOnce(&JitSession<'_>) -> Result<Return, CodegenError>,
     {
+        let host_width = context::host_pointer_width();
+        if self.options.pointer_width != host_width {
+            return Err(attach_entry_file(
+                CodegenError::jit_error(format!(
+                    "cannot JIT-execute {}-bit target module on a {}-bit host",
+                    self.options.pointer_width.bits(),
+                    host_width.bits(),
+                )),
+                model,
+            ));
+        }
+
         let context = Context::create();
         let ctx = self.build_module(&context, program, model, true)?;
         let module = ctx.into_module();

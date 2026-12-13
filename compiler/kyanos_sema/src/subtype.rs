@@ -763,11 +763,17 @@ fn is_class_ty(symbols: &SymbolTable, types: &TypeInterner, ty: TyId) -> bool {
 
 /// Returns `true` if `sym` is a numeric-only `enum` declaration without payloads.
 fn is_numeric_only_enum(symbols: &SymbolTable, sym: SymbolId) -> bool {
-    matches!(
-        symbols.get(sym).kind,
+    numeric_enum_tag_type(symbols, sym).is_some()
+}
+
+/// Returns the backing integer tag type if `sym` is a numeric-only `enum` declaration.
+pub(crate) fn numeric_enum_tag_type(symbols: &SymbolTable, sym: SymbolId) -> Option<PrimitiveTy> {
+    match symbols.get(sym).kind {
         SymbolKind::Enum {
             is_numeric_only: true,
+            tag_type,
             ..
-        }
-    )
+        } => Some(tag_type.unwrap_or(PrimitiveTy::I32)),
+        _ => None,
+    }
 }

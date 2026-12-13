@@ -621,3 +621,282 @@ function bad(): char {
         bad_out.diagnostics()
     );
 }
+
+/// Verifies default parameter expressions only see preceding parameters and reject self/forward refs and `this`/`super`.
+#[test]
+fn test_default_parameter_scope_and_this_super_isolation() {
+    let ok_src = r#"
+const outerBase: int = 10;
+
+function addScaled(a: int, b: int = a + outerBase, c: int = a + b): int {
+    return c;
+}
+
+struct Helper {
+    public val: int;
+    constructor(val: int) {
+        this.val = val;
+    }
+    public mix(x: int, y: int = x * 2): int {
+        return this.val + x + y;
+    }
+}
+
+struct Caller {
+    public step: int;
+    public helper: Helper;
+    constructor(step: int) {
+        this.step = step;
+        this.helper = new Helper(step);
+    }
+    public run(): int {
+        return this.helper.mix(this.step) + addScaled(1);
+    }
+}
+"#;
+    let ok_out = run_sema(ok_src);
+    assert!(
+        !ok_out.has_errors(),
+        "unexpected diagnostics for valid default parameters: {:?}",
+        ok_out.diagnostics()
+    );
+    assert_no_unresolved_or_error_nodes(&ok_out);
+
+    let forward_src = r#"
+const b = 100;
+function badForward(a: int = b, b: int = 1): int {
+    return a + b;
+}
+"#;
+    let forward_out = run_sema(forward_src);
+    assert!(
+        has_error_code(&forward_out, SemaErrorCode::UseBeforeAssignment),
+        "forward parameter ref (even shadowing outer binding) must emit E3001, got: {:?}",
+        forward_out.diagnostics()
+    );
+
+    let self_ref_src = r#"
+function badSelf(a: int = a): int {
+    return a;
+}
+"#;
+    let self_ref_out = run_sema(self_ref_src);
+    assert!(
+        has_error_code(&self_ref_out, SemaErrorCode::UseBeforeAssignment),
+        "self-referencing default param must emit E3001, got: {:?}",
+        self_ref_out.diagnostics()
+    );
+
+    let this_method_src = r#"
+class Box {
+    public v: int = 1;
+    public bad(x: int = this.v): int {
+        return x;
+    }
+}
+"#;
+    let this_method_out = run_sema(this_method_src);
+    assert!(
+        has_error_code(&this_method_out, SemaErrorCode::InvalidSelfOrSuper),
+        "`this` in method default param must emit E1007, got: {:?}",
+        this_method_out.diagnostics()
+    );
+
+    let this_ctor_src = r#"
+struct Pair {
+    public v: int;
+    constructor(v: int = 1, x: int = this.v) {
+        this.v = x;
+    }
+}
+"#;
+    let this_ctor_out = run_sema(this_ctor_src);
+    assert!(
+        has_error_code(&this_ctor_out, SemaErrorCode::InvalidSelfOrSuper),
+        "`this` in constructor default param must emit E1007, got: {:?}",
+        this_ctor_out.diagnostics()
+    );
+
+    let super_method_src = r#"
+class Base {
+    protected v: int = 5;
+}
+class Derived extends Base {
+    public bad(x: int = super.v): int {
+        return x;
+    }
+}
+"#;
+    let super_method_out = run_sema(super_method_src);
+    assert!(
+        has_error_code(&super_method_out, SemaErrorCode::InvalidSelfOrSuper),
+        "`super` in method default param must emit E1007, got: {:?}",
+        super_method_out.diagnostics()
+    );
+}
+
+/// Verifies `check_lvalue_mutable` evaluates LHS once without duplicate diagnostics or exponential blowup.
+#[test]
+fn test_lvalue_mutability_linear_and_single_diagnostic() {
+    // Deeply nested value-type lvalue (`[...[int; 1]...; 1]` depth 28): O(2^28) would hang, O(28) finishes instantly.
+    let depth = 28;
+    let mut ty_str = String::from("int");
+    let mut index_chain = String::from("arr");
+    for _ in 0..depth {
+        ty_str = format!("{ty_str}[1]");
+        index_chain.push_str("[0]");
+    }
+    let deep_ok_src =
+        format!("function deepAssign(arr: &{ty_str}): void {{\n    {index_chain} = 42;\n}}\n");
+    let deep_ok_out = run_sema(&deep_ok_src);
+    assert!(
+        !deep_ok_out.has_errors(),
+        "unexpected diagnostics for deep value-type assignment: {:?}",
+        deep_ok_out.diagnostics()
+    );
+    assert_no_unresolved_or_error_nodes(&deep_ok_out);
+
+    let deep_const_src = format!(
+        "function deepConstAssign(arr: &const {ty_str}): void {{\n    {index_chain} = 42;\n}}\n"
+    );
+    let deep_const_out = run_sema(&deep_const_src);
+    assert!(
+        has_error_code(&deep_const_out, SemaErrorCode::ImmutableMutation),
+        "deep assignment into `&const` fixed array must emit E2007, got: {:?}",
+        deep_const_out.diagnostics()
+    );
+
+    // LHS subexpression error must only be diagnosed once (`=` / `+=` / `++` / `&`).
+    let dup_diag_src = r#"
+struct Box {
+    public x: int;
+}
+function getBox(n: int): Box {
+    return Box { x: n };
+}
+function test(): void {
+    getBox(missingArgA).x = 1;
+    getBox(missingArgB).x += 1;
+    getBox(missingArgC).x++;
+    let p = &getBox(missingArgD).x;
+}
+"#;
+    let dup_diag_out = run_sema(dup_diag_src);
+    let undef_errs = dup_diag_out
+        .diagnostics()
+        .iter()
+        .filter(|d| d.code == Some(SemaErrorCode::UndefinedSymbol.as_str()))
+        .count();
+    assert_eq!(
+        undef_errs,
+        4,
+        "each missingArg in LHS must be diagnosed exactly once, got: {:?}",
+        dup_diag_out.diagnostics()
+    );
+}
+
+/// Verifies `as` casts do not destructively unify `{integer}` variables and allow `MustBeInt -> float`, numeric enums, and truncating direct literals.
+#[test]
+fn test_integer_literal_variable_cast_preserves_type_and_enum_float() {
+    let ok_src = r#"
+enum Color { Red = 0, Green = 1 }
+enum Small: byte { A = 1 }
+enum Big: ulong { Huge = 5000000000 }
+
+function ok(): int {
+    // 1. MustBeInt `{integer}` cast to float/double.
+    let shift = 1 << 4;
+    let d: double = shift as double;
+    let f: float = shift as float;
+    let si: int = shift;
+    let onlyD: double = (1 << 3) as double;
+
+    // 2. Non-destructive cast on `{integer}` variable preserves type for downstream constraints.
+    let x = 10;
+    let xb: byte = x as byte;
+    let xf: float = x as float;
+    let xo: Object = x as Object;
+    let xn: int = x;
+
+    let y = 65;
+    let yc: char = y as char;
+    let yn: int = y;
+
+    // 3. Direct truncating/wrapping integer literal casts skip E2011.
+    let truncByte: byte = 300 as byte;
+    let negUint: uint = (-1) as uint;
+    let bigInt: int = 5000000000 as int;
+
+    // 4. Numeric enum casts from `{integer}` literal and variable.
+    let c0: Color = 0 as Color;
+    let cSmall: Small = 300 as Small;
+    let cBig: Big = 5000000000 as Big;
+    let ev = 1;
+    let cVar: Color = ev as Color;
+    let evLong: ulong = ev;
+
+    return si + xn + yn + (truncByte as int);
+}
+"#;
+    let ok_out = run_sema(ok_src);
+    assert!(
+        !ok_out.has_errors(),
+        "unexpected diagnostics for integer cast rules: {:?}",
+        ok_out.diagnostics()
+    );
+    assert_no_unresolved_or_error_nodes(&ok_out);
+
+    let bad_char_float_src = r#"
+function bad(): double {
+    let x = 65;
+    let c = x as char;
+    return x;
+}
+"#;
+    let bad_char_float_out = run_sema(bad_char_float_src);
+    assert!(
+        has_error_code(&bad_char_float_out, SemaErrorCode::TypeMismatch),
+        "`x as char` must require integer `x`, rejecting `double` return, got: {:?}",
+        bad_char_float_out.diagnostics()
+    );
+
+    let bad_enum_float_src = r#"
+enum Color { Red = 0 }
+function bad(): double {
+    let x = 0;
+    let c = x as Color;
+    return x;
+}
+"#;
+    let bad_enum_float_out = run_sema(bad_enum_float_src);
+    assert!(
+        has_error_code(&bad_enum_float_out, SemaErrorCode::TypeMismatch),
+        "`x as Color` must require integer `x`, rejecting `double` return, got: {:?}",
+        bad_enum_float_out.diagnostics()
+    );
+
+    let bad_payload_enum_src = r#"
+enum Msg { Empty, Num(int) }
+function bad(): Msg {
+    return 0 as Msg;
+}
+"#;
+    let bad_payload_enum_out = run_sema(bad_payload_enum_src);
+    assert!(
+        has_error_code(&bad_payload_enum_out, SemaErrorCode::InvalidCastOrOperator),
+        "non-numeric payload enum cast from integer must emit E2005, got: {:?}",
+        bad_payload_enum_out.diagnostics()
+    );
+
+    let bad_neg_ptr_src = r#"
+function bad(): rawptr {
+    return (-1) as rawptr;
+}
+"#;
+    let bad_neg_ptr_out = run_sema(bad_neg_ptr_src);
+    assert!(
+        has_error_code(&bad_neg_ptr_out, SemaErrorCode::IntegerLiteralOutOfRange),
+        "negative literal cast to rawptr must emit E2011, got: {:?}",
+        bad_neg_ptr_out.diagnostics()
+    );
+}
