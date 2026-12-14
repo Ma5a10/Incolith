@@ -40,6 +40,7 @@ pub(crate) enum CheckState {
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct OwnerTypeInfo {
+    pub owner_sym: SymbolId,
     pub self_ty: TyId,
     pub base_class: Option<TyId>,
     pub is_struct: bool,
@@ -159,7 +160,7 @@ pub(crate) fn check_module<'ast>(
     };
 
     checker.index_program(program, collected);
-    checker.run(program);
+    checker.run(program, collected);
 }
 
 /// Stateful Pass 3 driver that orchestrates bidirectional local type inference,
@@ -310,6 +311,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                                     body: &ctor.body,
                                     body_scope,
                                     owner_type: Some(OwnerTypeInfo {
+                                        owner_sym: struct_id,
                                         self_ty,
                                         base_class: None,
                                         is_struct: true,
@@ -336,6 +338,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                                     body: &method.body,
                                     body_scope,
                                     owner_type: Some(OwnerTypeInfo {
+                                        owner_sym: struct_id,
                                         self_ty,
                                         base_class: None,
                                         is_struct: true,
@@ -408,6 +411,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                                     body: &ctor.body,
                                     body_scope,
                                     owner_type: Some(OwnerTypeInfo {
+                                        owner_sym: class_id,
                                         self_ty,
                                         base_class,
                                         is_struct: false,
@@ -434,6 +438,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                                     body: &method.body,
                                     body_scope,
                                     owner_type: Some(OwnerTypeInfo {
+                                        owner_sym: class_id,
                                         self_ty,
                                         base_class,
                                         is_struct: false,
@@ -460,6 +465,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                                     body: &gs.body,
                                     body_scope,
                                     owner_type: Some(OwnerTypeInfo {
+                                        owner_sym: class_id,
                                         self_ty,
                                         base_class,
                                         is_struct: false,
@@ -510,8 +516,8 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         self.ordered_fns.push(entry.sym_id);
     }
 
-    /// Runs Pass 3 across field initializers, top-level statements, and all callable bodies.
-    fn run(&mut self, program: &'ast Program) {
+    /// Runs Pass 3 across field initializers, top-level statements, callable bodies, and type contracts.
+    fn run(&mut self, program: &'ast Program, collected: &CollectedModule) {
         // 1. Check and infer all class/struct field initializers.
         let field_ids = self.ordered_field_inits.clone();
         for field_id in field_ids {
@@ -524,10 +530,11 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         self.state = FnCheckState::top_level(self.root_scope);
         for elem in &program.elements {
             match elem {
-                SourceElement::Decl(d) => match &d.kind {
-                    DeclKind::Variable(vs) => self.check_top_level_var_stmt(vs),
-                    _ => {}
-                },
+                SourceElement::Decl(d) => {
+                    if let DeclKind::Variable(vs) = &d.kind {
+                        self.check_top_level_var_stmt(vs);
+                    }
+                }
                 SourceElement::Export(exp) => match &exp.kind {
                     ExportKind::Decl(d) => {
                         if let DeclKind::Variable(vs) = &d.kind {
@@ -551,6 +558,22 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             if self.fn_states.get(&fn_id).copied() == Some(CheckState::Unchecked) {
                 self.check_callable_body(fn_id);
             }
+        }
+
+        // 4. Verify explicit `implements` conformance and `class` override contracts.
+        self.check_type_contracts(program, collected);
+    }
+
+    /// Returns the enclosing nominal `struct` or `class` [`SymbolId`] for member visibility checks.
+    #[inline]
+    pub(crate) fn caller_owner_sym(&self) -> Option<SymbolId> {
+        if let Some(owner) = self.state.owner_type {
+            return Some(owner.owner_sym);
+        }
+        let ctx = self.state.owner_ctx?;
+        match self.types.get(ctx.self_ty) {
+            Ty::Named { symbol, .. } => Some(*symbol),
+            _ => None,
         }
     }
 
@@ -688,7 +711,6 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         if let Some(&var_init) = self.top_level_var_inits.get(&sym_id) {
             let saved =
                 std::mem::replace(&mut self.state, FnCheckState::top_level(self.root_scope));
-            self.state = FnCheckState::top_level(self.root_scope);
             self.check_top_level_var_decl(var_init.decl, var_init.modifier);
             self.finalize_current_scope();
             self.state = saved;
@@ -1404,15 +1426,9 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                             Some(self.types.error())
                         } else if p == self.types.never() {
                             Some(v)
-                        } else if v == self.types.never() {
-                            Some(p)
-                        } else if subtype::is_assignable(
-                            self.types,
-                            self.symbols,
-                            self.prelude,
-                            v,
-                            p,
-                        ) {
+                        } else if v == self.types.never()
+                            || subtype::is_assignable(self.types, self.symbols, self.prelude, v, p)
+                        {
                             Some(p)
                         } else if subtype::is_assignable(
                             self.types,
@@ -1426,7 +1442,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                             subtype::common_class_base(self.types, self.symbols, self.prelude, p, v)
                         {
                             Some(common)
-                        } else if let Ok(unified) = self.state.infer.unify(
+                        } else if let Some(unified) = self.state.infer.unify(
                             self.types,
                             self.symbols,
                             self.diagnostics,
@@ -1455,6 +1471,511 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 };
             }
         }
+    }
+
+    /// Validates explicit `implements` clauses and `class` inheritance overrides across `program`.
+    fn check_type_contracts(&mut self, program: &'ast Program, collected: &CollectedModule) {
+        for elem in &program.elements {
+            match elem {
+                SourceElement::Decl(d) => self.check_decl_contracts(d, collected),
+                SourceElement::Export(exp) => {
+                    if let ExportKind::Decl(d) = &exp.kind {
+                        self.check_decl_contracts(d, collected);
+                    }
+                }
+                SourceElement::Stmt(stmt) => {
+                    if let StmtKind::Decl(d) = &stmt.kind {
+                        self.check_decl_contracts(d, collected);
+                    }
+                }
+                SourceElement::Import(_) => {}
+            }
+        }
+    }
+
+    /// Checks `implements` conformance and inheritance overrides for a single declaration.
+    fn check_decl_contracts(&mut self, decl: &'ast Decl, collected: &CollectedModule) {
+        match &decl.kind {
+            DeclKind::Struct(st) => {
+                let Some(&struct_id) = collected.decl_symbols.get(&decl.id) else {
+                    return;
+                };
+                let self_ty = self
+                    .symbols
+                    .get(struct_id)
+                    .ty
+                    .unwrap_or_else(|| self.types.error());
+                let implements = match &self.symbols.get(struct_id).kind {
+                    SymbolKind::Struct { implements, .. } => implements.clone(),
+                    _ => Vec::new(),
+                };
+                let clause_spans: Vec<Span> = st.implements.iter().map(|t| t.span).collect();
+                self.check_implements_list(self_ty, &implements, &clause_spans, st.name.span);
+            }
+            DeclKind::Class(cls) => {
+                let Some(&class_id) = collected.decl_symbols.get(&decl.id) else {
+                    return;
+                };
+                let (self_ty, base_class, implements) = match &self.symbols.get(class_id).kind {
+                    SymbolKind::Class {
+                        base_class,
+                        implements,
+                        ..
+                    } => (
+                        self.symbols
+                            .get(class_id)
+                            .ty
+                            .unwrap_or_else(|| self.types.error()),
+                        *base_class,
+                        implements.clone(),
+                    ),
+                    _ => return,
+                };
+                let clause_spans: Vec<Span> = cls.implements.iter().map(|t| t.span).collect();
+                self.check_implements_list(self_ty, &implements, &clause_spans, cls.name.span());
+
+                if let Some(base_ty) = base_class {
+                    self.check_class_overrides(class_id, cls, base_ty, collected);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Validates that `self_ty` structurally conforms to every interface in `implements`.
+    fn check_implements_list(
+        &mut self,
+        self_ty: TyId,
+        implements: &[TyId],
+        clause_spans: &[Span],
+        fallback_span: Span,
+    ) {
+        for (idx, &impl_ty) in implements.iter().enumerate() {
+            let span = clause_spans.get(idx).copied().unwrap_or(fallback_span);
+            let Ty::Named {
+                symbol: iface_sym,
+                type_args: iface_args,
+            } = self.types.get(impl_ty).clone()
+            else {
+                continue;
+            };
+            if !matches!(
+                self.symbols.get(iface_sym).kind,
+                SymbolKind::Interface { .. }
+            ) {
+                continue;
+            }
+            if let Err(reasons) = subtype::check_interface_conformance(
+                self.types,
+                self.symbols,
+                self.prelude,
+                self_ty,
+                iface_sym,
+                &iface_args,
+            ) {
+                for msg in reasons {
+                    self.diagnostics
+                        .push(diagnostic::interface_conformance_error(
+                            self.file_id,
+                            span,
+                            msg,
+                        ));
+                }
+            }
+        }
+    }
+
+    /// Validates member visibility and signature compatibility for all overridden members in `cls`.
+    fn check_class_overrides(
+        &mut self,
+        class_id: SymbolId,
+        cls: &'ast kyanos_ast::ClassDecl,
+        base_ty: TyId,
+        collected: &CollectedModule,
+    ) {
+        let class_name = self.symbols.get(class_id).name.clone();
+        for member in &cls.members {
+            match member {
+                ClassMember::Constructor(_) => {}
+                ClassMember::Field(field) => {
+                    if field.is_static {
+                        continue;
+                    }
+                    let Some(&field_sym) = collected.member_symbols.get(&field.span) else {
+                        continue;
+                    };
+                    let field_name = match &field.name {
+                        kyanos_ast::ClassElementName::Ident(id) => id.as_str(),
+                        kyanos_ast::ClassElementName::Private(pid) => pid.as_str(),
+                    };
+                    let Some(base_member) = subtype::lookup_instance_member(
+                        self.types,
+                        self.symbols,
+                        self.prelude,
+                        base_ty,
+                        field_name,
+                    ) else {
+                        continue;
+                    };
+                    if base_member.is_static {
+                        continue;
+                    }
+                    let base_sym = self.symbols.get(base_member.symbol).clone();
+                    if base_sym.visibility == Visibility::Private {
+                        continue;
+                    }
+                    let der_sym = self.symbols.get(field_sym).clone();
+                    self.check_override_visibility(
+                        &class_name,
+                        field_name,
+                        der_sym.visibility,
+                        field.name.span(),
+                        base_sym.visibility,
+                        base_sym.file_id,
+                        base_sym.span,
+                    );
+                    match &base_sym.kind {
+                        SymbolKind::Field {
+                            is_readonly: base_ro,
+                            ..
+                        } => {
+                            let der_ro = matches!(
+                                der_sym.kind,
+                                SymbolKind::Field {
+                                    is_readonly: true,
+                                    ..
+                                }
+                            );
+                            if !*base_ro && der_ro {
+                                self.diagnostics.push(diagnostic::invalid_declaration(
+                                    self.file_id,
+                                    field.span,
+                                    format!(
+                                        "Field `{}` in `{}` cannot override mutable inherited field with `readonly`",
+                                        field_name, class_name
+                                    ),
+                                ));
+                            }
+                            let der_ty = der_sym.ty.unwrap_or_else(|| self.types.error());
+                            let type_ok = if *base_ro {
+                                subtype::is_assignable(
+                                    self.types,
+                                    self.symbols,
+                                    self.prelude,
+                                    der_ty,
+                                    base_member.ty,
+                                )
+                            } else {
+                                subtype::is_assignable(
+                                    self.types,
+                                    self.symbols,
+                                    self.prelude,
+                                    der_ty,
+                                    base_member.ty,
+                                ) && subtype::is_assignable(
+                                    self.types,
+                                    self.symbols,
+                                    self.prelude,
+                                    base_member.ty,
+                                    der_ty,
+                                )
+                            };
+                            if !type_ok {
+                                let exp_str = self.types.format_ty(base_member.ty, self.symbols);
+                                let got_str = self.types.format_ty(der_ty, self.symbols);
+                                self.diagnostics.push(diagnostic::type_mismatch(
+                                    self.file_id,
+                                    field.span,
+                                    &exp_str,
+                                    &got_str,
+                                ));
+                            }
+                        }
+                        _ => {
+                            self.diagnostics.push(diagnostic::invalid_declaration(
+                                self.file_id,
+                                field.span,
+                                format!(
+                                    "Property `{}` in `{}` cannot override non-field member in base class",
+                                    field_name, class_name
+                                ),
+                            ));
+                        }
+                    }
+                }
+                ClassMember::Method(method) => {
+                    if method.is_static {
+                        continue;
+                    }
+                    let Some(&m_sym) = collected.member_symbols.get(&method.span) else {
+                        continue;
+                    };
+                    let m_name = match &method.name {
+                        kyanos_ast::ClassElementName::Ident(id) => id.as_str(),
+                        kyanos_ast::ClassElementName::Private(pid) => pid.as_str(),
+                    };
+                    let Some(base_member) = subtype::lookup_instance_member(
+                        self.types,
+                        self.symbols,
+                        self.prelude,
+                        base_ty,
+                        m_name,
+                    ) else {
+                        continue;
+                    };
+                    if base_member.is_static {
+                        continue;
+                    }
+                    let base_sym = self.symbols.get(base_member.symbol).clone();
+                    if base_sym.visibility == Visibility::Private {
+                        continue;
+                    }
+                    let der_sym = self.symbols.get(m_sym).clone();
+                    self.check_override_visibility(
+                        &class_name,
+                        m_name,
+                        der_sym.visibility,
+                        method.name.span(),
+                        base_sym.visibility,
+                        base_sym.file_id,
+                        base_sym.span,
+                    );
+                    if !matches!(base_sym.kind, SymbolKind::Method { .. }) {
+                        self.diagnostics.push(diagnostic::invalid_declaration(
+                            self.file_id,
+                            method.span,
+                            format!(
+                                "Method `{}` in `{}` cannot override non-method member in base class",
+                                m_name, class_name
+                            ),
+                        ));
+                        continue;
+                    }
+                    let der_ty = der_sym.ty.unwrap_or_else(|| self.types.error());
+                    if let (Ty::Function(der_fn), Ty::Function(base_fn)) = (
+                        self.types.get(der_ty).clone(),
+                        self.types.get(base_member.ty).clone(),
+                    ) {
+                        let mut assumptions = HashSet::new();
+                        if !subtype::is_function_subtype(
+                            self.types,
+                            self.symbols,
+                            self.prelude,
+                            &der_fn,
+                            &base_fn,
+                            &mut assumptions,
+                        ) {
+                            let exp_str = self.types.format_ty(base_member.ty, self.symbols);
+                            let got_str = self.types.format_ty(der_ty, self.symbols);
+                            self.diagnostics.push(
+                                diagnostic::type_mismatch(
+                                    self.file_id,
+                                    method.span,
+                                    &exp_str,
+                                    &got_str,
+                                )
+                                .with_note(format!(
+                                    "Method `{}` in `{}` has an incompatible override signature",
+                                    m_name, class_name
+                                )),
+                            );
+                        }
+                    }
+                }
+                ClassMember::GetterSetter(gs) => {
+                    if gs.is_static {
+                        continue;
+                    }
+                    let Some(&func_sym) = collected.member_symbols.get(&gs.span) else {
+                        continue;
+                    };
+                    let acc_name = match &gs.name {
+                        kyanos_ast::ClassElementName::Ident(id) => id.as_str(),
+                        kyanos_ast::ClassElementName::Private(pid) => pid.as_str(),
+                    };
+                    let Some(base_member) = subtype::lookup_instance_member(
+                        self.types,
+                        self.symbols,
+                        self.prelude,
+                        base_ty,
+                        acc_name,
+                    ) else {
+                        continue;
+                    };
+                    if base_member.is_static {
+                        continue;
+                    }
+                    let base_sym = self.symbols.get(base_member.symbol).clone();
+                    if base_sym.visibility == Visibility::Private {
+                        continue;
+                    }
+                    let SymbolKind::Accessor {
+                        getter: base_get,
+                        setter: base_set,
+                        ..
+                    } = base_sym.kind
+                    else {
+                        self.diagnostics.push(diagnostic::invalid_declaration(
+                            self.file_id,
+                            gs.span,
+                            format!(
+                                "Accessor `{}` in `{}` cannot override non-accessor member in base class",
+                                acc_name, class_name
+                            ),
+                        ));
+                        continue;
+                    };
+                    let der_func = self.symbols.get(func_sym).clone();
+                    let der_sig = der_func.ty.unwrap_or_else(|| self.types.error());
+                    match gs.kind {
+                        AccessorKind::Get => {
+                            if let Some(bg_id) = base_get {
+                                let bg_sym = self.symbols.get(bg_id).clone();
+                                if bg_sym.visibility != Visibility::Private {
+                                    self.check_override_visibility(
+                                        &class_name,
+                                        acc_name,
+                                        der_func.visibility,
+                                        gs.name.span(),
+                                        bg_sym.visibility,
+                                        bg_sym.file_id,
+                                        bg_sym.span,
+                                    );
+                                }
+                                let raw_bg_sig = bg_sym.ty.unwrap_or_else(|| self.types.error());
+                                let sub_bg_sig = subtype::substitute_owner_type_args(
+                                    self.types,
+                                    self.symbols,
+                                    base_member.owner,
+                                    &base_member.owner_type_args,
+                                    raw_bg_sig,
+                                );
+                                if let (Ty::Function(df), Ty::Function(bf)) = (
+                                    self.types.get(der_sig).clone(),
+                                    self.types.get(sub_bg_sig).clone(),
+                                ) {
+                                    if !subtype::is_assignable(
+                                        self.types,
+                                        self.symbols,
+                                        self.prelude,
+                                        df.ret,
+                                        bf.ret,
+                                    ) {
+                                        let exp_str = self.types.format_ty(bf.ret, self.symbols);
+                                        let got_str = self.types.format_ty(df.ret, self.symbols);
+                                        self.diagnostics.push(diagnostic::type_mismatch(
+                                            self.file_id,
+                                            gs.span,
+                                            &exp_str,
+                                            &got_str,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        AccessorKind::Set => {
+                            if let Some(bs_id) = base_set {
+                                let bs_sym = self.symbols.get(bs_id).clone();
+                                if bs_sym.visibility != Visibility::Private {
+                                    self.check_override_visibility(
+                                        &class_name,
+                                        acc_name,
+                                        der_func.visibility,
+                                        gs.name.span(),
+                                        bs_sym.visibility,
+                                        bs_sym.file_id,
+                                        bs_sym.span,
+                                    );
+                                }
+                                let raw_bs_sig = bs_sym.ty.unwrap_or_else(|| self.types.error());
+                                let sub_bs_sig = subtype::substitute_owner_type_args(
+                                    self.types,
+                                    self.symbols,
+                                    base_member.owner,
+                                    &base_member.owner_type_args,
+                                    raw_bs_sig,
+                                );
+                                if let (Ty::Function(df), Ty::Function(bf)) = (
+                                    self.types.get(der_sig).clone(),
+                                    self.types.get(sub_bs_sig).clone(),
+                                ) {
+                                    if let (Some(dp), Some(bp)) =
+                                        (df.params.first(), bf.params.first())
+                                    {
+                                        if !subtype::is_assignable(
+                                            self.types,
+                                            self.symbols,
+                                            self.prelude,
+                                            bp.ty,
+                                            dp.ty,
+                                        ) {
+                                            let exp_str = self.types.format_ty(bp.ty, self.symbols);
+                                            let got_str = self.types.format_ty(dp.ty, self.symbols);
+                                            self.diagnostics.push(diagnostic::type_mismatch(
+                                                self.file_id,
+                                                gs.span,
+                                                &exp_str,
+                                                &got_str,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Emits `E1008` when an overriding member narrows the visibility of a base-class member.
+    #[allow(clippy::too_many_arguments)]
+    fn check_override_visibility(
+        &mut self,
+        class_name: &str,
+        member_name: &str,
+        der_vis: Visibility,
+        der_span: Span,
+        base_vis: Visibility,
+        base_file_id: FileId,
+        base_span: Span,
+    ) {
+        if visibility_rank(der_vis) < visibility_rank(base_vis) {
+            let mut diag = diagnostic::invalid_declaration(
+                self.file_id,
+                der_span,
+                format!(
+                    "Member `{}` in `{}` cannot narrow visibility from `{}` to `{}`",
+                    member_name,
+                    class_name,
+                    subtype::visibility_label(base_vis),
+                    subtype::visibility_label(der_vis),
+                ),
+            );
+            if !base_span.is_dummy() {
+                diag = diag.with_secondary_label(
+                    base_file_id,
+                    base_span,
+                    format!(
+                        "base member `{}` declared `{}` here",
+                        member_name,
+                        subtype::visibility_label(base_vis)
+                    ),
+                );
+            }
+            self.diagnostics.push(diag);
+        }
+    }
+}
+
+/// Maps member [`Visibility`] to a monotonic wideness rank for override checking.
+#[inline]
+const fn visibility_rank(vis: Visibility) -> u8 {
+    match vis {
+        Visibility::Private => 0,
+        Visibility::Protected => 1,
+        Visibility::ModulePrivate => 2,
+        Visibility::Public => 3,
     }
 }
 

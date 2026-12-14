@@ -403,6 +403,47 @@ pub fn immutable_mutation(file_id: FileId, span: Span, message: impl Into<String
         .with_primary_span(file_id, span)
 }
 
+/// Builds an inaccessible member error (`E1005`) pointing to the member access and optional declaration.
+pub fn inaccessible_member(
+    file_id: FileId,
+    span: Span,
+    owner_name: &str,
+    member_name: &str,
+    vis_label: &str,
+    decl_file_id: FileId,
+    decl_span: Span,
+) -> Diagnostic {
+    let mut diag = Diagnostic::error(format!(
+        "Member `{}` of `{}` is {} and not accessible here",
+        member_name, owner_name, vis_label
+    ))
+    .with_code(SemaErrorCode::InaccessibleMember.as_str())
+    .with_primary_label(
+        file_id,
+        span,
+        format!("{} member `{}` cannot be accessed", vis_label, member_name),
+    );
+    if !decl_span.is_dummy() {
+        diag = diag.with_secondary_label(
+            decl_file_id,
+            decl_span,
+            format!("`{}` declared {} here", member_name, vis_label),
+        );
+    }
+    diag
+}
+
+/// Builds an interface conformance or object-safety error (`E2010`).
+pub fn interface_conformance_error(
+    file_id: FileId,
+    span: Span,
+    message: impl Into<String>,
+) -> Diagnostic {
+    Diagnostic::error(message)
+        .with_code(SemaErrorCode::InterfaceConformanceError.as_str())
+        .with_primary_span(file_id, span)
+}
+
 /// Builds an invalid control-flow statement context error (`E3006`).
 pub fn invalid_control_flow(file_id: FileId, span: Span, message: impl Into<String>) -> Diagnostic {
     Diagnostic::error(message)

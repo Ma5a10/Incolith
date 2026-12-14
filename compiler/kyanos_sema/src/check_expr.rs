@@ -28,6 +28,12 @@ enum LvalueError {
     Immutable(&'static str),
 }
 
+struct MemberAccessResult {
+    resolved: subtype::ResolvedMember,
+    recv_ty: Option<TyId>,
+    is_super_or_static: bool,
+}
+
 impl<'a, 'ast> Pass3Checker<'a, 'ast> {
     /// Checks `expr` under an expected contextual type `expected`, returning its resolved type.
     pub(crate) fn check_expr(&mut self, expr: &'ast Expr, expected: TyId) -> TyId {
@@ -65,6 +71,12 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                         return self.state.infer.resolve_shallow(self.types, lit_ty);
                     }
                 }
+            }
+        }
+
+        if let Some(inner_ty) = self.prelude.as_option(self.types, expected) {
+            if let Some(opt_res) = self.try_check_option_variant(expr, expected, inner_ty) {
+                return opt_res;
             }
         }
 
@@ -160,11 +172,11 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 let bool_ty = self.types.bool();
                 self.check_expr(condition, bool_ty);
                 let t1 = self.check_expr(then_expr, expected);
-                let _t2 = self.check_expr(else_expr, expected);
-                let ty = if self.types.is_error(t1) {
+                let t2 = self.check_expr(else_expr, expected);
+                let ty = if self.types.is_error(t1) || self.types.is_error(t2) {
                     self.types.error()
                 } else {
-                    expected
+                    self.state.infer.resolve_shallow(self.types, expected)
                 };
                 self.record_node_type(expr.id, ty)
             }
@@ -571,7 +583,9 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         let t = self.synth_expr(target);
         let mut_res = self.check_lvalue_mutable(target);
         match mut_res {
-            Ok(true) => {}
+            Ok(true) => {
+                self.check_target_setter_visibility(target);
+            }
             Ok(false) => {
                 self.diagnostics.push(diagnostic::immutable_mutation(
                     self.file_id,
@@ -891,8 +905,8 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             r,
             span,
         ) {
-            Ok(ty) => ty,
-            Err(()) => {
+            Some(ty) => ty,
+            None => {
                 let l_str = self.types.format_ty(l, self.symbols);
                 let r_str = self.types.format_ty(r, self.symbols);
                 self.diagnostics.push(diagnostic::type_mismatch(
@@ -922,7 +936,11 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         let mut_res = self.check_lvalue_mutable(target);
 
         match mut_res {
-            Ok(true) => {}
+            Ok(true) => {
+                if op != AssignOp::Assign {
+                    self.check_target_setter_visibility(target);
+                }
+            }
             Ok(false) => {
                 self.diagnostics.push(diagnostic::immutable_mutation(
                     self.file_id,
@@ -1067,14 +1085,24 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             is_optional: false,
         } = &target.kind
         {
-            let Some(resolved) = self.resolve_member_access(target, recv, property) else {
+            let Some(access) = self.resolve_member_access(target, recv, property) else {
                 return self.record_node_type(target.id, self.types.error());
             };
+            let resolved = access.resolved;
             if let SymbolKind::Accessor {
                 setter: Some(setter_id),
                 ..
             } = self.symbols.get(resolved.symbol).kind
             {
+                let prop_name = member_prop_name(property);
+                self.check_symbol_visibility(
+                    setter_id,
+                    resolved.owner,
+                    prop_name,
+                    property.span(),
+                    access.recv_ty,
+                    access.is_super_or_static,
+                );
                 self.module
                     .set_resolution(target.id, Resolution::Member(resolved.symbol));
                 let param_ty = self.symbols.get(setter_id).ty.and_then(|sig_id| {
@@ -1095,7 +1123,15 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                     return self.record_node_type(target.id, sub_ty);
                 }
             }
-            let ty = self.finish_member_synth(target, property, resolved);
+            let ty = self.finish_member_synth(
+                target,
+                property,
+                MemberAccessResult {
+                    resolved,
+                    recv_ty: access.recv_ty,
+                    is_super_or_static: access.is_super_or_static,
+                },
+            );
             return self.record_node_type(target.id, ty);
         }
         self.synth_expr(target)
@@ -1103,9 +1139,24 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
 
     /// Checks whether a pre-synthesized `expr` is a valid lvalue and returns `Ok(true)` if mutable.
     fn check_lvalue_mutable(&self, expr: &'ast Expr) -> Result<bool, LvalueError> {
+        self.check_lvalue_mutable_inner(expr, true)
+    }
+
+    /// Recursively checks lvalue mutability; `this` is disallowed at root (`this = ...`) but mutable as a value receiver (`this.x = ...`).
+    fn check_lvalue_mutable_inner(
+        &self,
+        expr: &'ast Expr,
+        is_root: bool,
+    ) -> Result<bool, LvalueError> {
         match &expr.kind {
-            ExprKind::Parenthesized(inner) => self.check_lvalue_mutable(inner),
-            ExprKind::This => Ok(true),
+            ExprKind::Parenthesized(inner) => self.check_lvalue_mutable_inner(inner, is_root),
+            ExprKind::This => {
+                if is_root {
+                    Err(LvalueError::NotAssignable)
+                } else {
+                    Ok(true)
+                }
+            }
             ExprKind::Ident(_) => match self.module.resolution(expr.id) {
                 Some(Resolution::Symbol(sym_id)) => match &self.symbols.get(sym_id).kind {
                     SymbolKind::Variable { binding, .. } => match binding {
@@ -1180,9 +1231,15 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 };
 
                 match &self.symbols.get(member_sym).kind {
-                    SymbolKind::Field { is_readonly, .. } => {
+                    SymbolKind::Field {
+                        is_readonly,
+                        owner: field_owner,
+                        ..
+                    } => {
                         let in_ctor_on_this = self.state.owner_type.is_some_and(|o| {
-                            o.is_constructor && matches!(recv.kind, ExprKind::This)
+                            o.is_constructor
+                                && o.owner_sym == *field_owner
+                                && matches!(unwrap_parens(recv).kind, ExprKind::This)
                         });
                         if *is_readonly && !in_ctor_on_this {
                             return Err(LvalueError::Immutable(
@@ -1190,7 +1247,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                             ));
                         }
                         if subtype::is_value_type(self.types, self.symbols, recv_res) {
-                            return self.check_lvalue_mutable(recv);
+                            return self.check_lvalue_mutable_inner(recv, false);
                         }
                         if let Ty::Reference { is_const, .. } | Ty::Pointer { is_const, .. } =
                             self.types.get(recv_res)
@@ -1228,7 +1285,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                     return Ok(true);
                 }
                 match self.types.get(recv_res) {
-                    Ty::FixedArray { .. } => self.check_lvalue_mutable(recv),
+                    Ty::FixedArray { .. } => self.check_lvalue_mutable_inner(recv, false),
                     Ty::Pointer { is_const, .. } | Ty::Reference { is_const, .. } => Ok(!*is_const),
                     Ty::Primitive(PrimitiveTy::String) => Err(LvalueError::Immutable(
                         "Cannot mutate individual characters of an immutable `string`",
@@ -1305,6 +1362,9 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         let from_ty = self.state.infer.resolve_shallow(self.types, from_raw);
 
         if self.types.is_error(from_ty) || self.types.is_error(to_ty) {
+            return to_ty;
+        }
+        if subtype::find_non_object_safe_interface(self.types, self.symbols, to_ty).is_some() {
             return to_ty;
         }
 
@@ -1460,10 +1520,10 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         target: &'ast Expr,
         property: &MemberProperty,
     ) -> TyId {
-        let Some(resolved) = self.resolve_member_access(expr, target, property) else {
+        let Some(access) = self.resolve_member_access(expr, target, property) else {
             return self.types.error();
         };
-        self.finish_member_synth(expr, property, resolved)
+        self.finish_member_synth(expr, property, access)
     }
 
     /// Records resolution and returns the instantiated member type from a pre-resolved member lookup.
@@ -1471,8 +1531,13 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         &mut self,
         expr: &'ast Expr,
         property: &MemberProperty,
-        resolved: subtype::ResolvedMember,
+        access: MemberAccessResult,
     ) -> TyId {
+        let resolved = access.resolved;
+        let self_ty = access.recv_ty.map(|t| match self.types.get(t) {
+            Ty::Reference { elem, .. } => *elem,
+            _ => t,
+        });
         let prop_name = member_prop_name(property);
         let sym_kind = self.symbols.get(resolved.symbol).kind.clone();
         match sym_kind {
@@ -1484,11 +1549,12 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                     .get(resolved.symbol)
                     .ty
                     .unwrap_or_else(|| self.types.error());
-                subtype::substitute_owner_type_args(
+                subtype::substitute_owner_type_args_with_self(
                     self.types,
                     self.symbols,
                     resolved.owner,
                     &resolved.owner_type_args,
+                    self_ty,
                     raw_ty,
                 )
             }
@@ -1501,11 +1567,12 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                     .get(resolved.symbol)
                     .ty
                     .unwrap_or_else(|| self.types.error());
-                subtype::substitute_owner_type_args(
+                subtype::substitute_owner_type_args_with_self(
                     self.types,
                     self.symbols,
                     resolved.owner,
                     &resolved.owner_type_args,
+                    self_ty,
                     raw_ty,
                 )
             }
@@ -1513,11 +1580,12 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 self.module
                     .set_resolution(expr.id, Resolution::Member(resolved.symbol));
                 let raw_ty = self.ensure_var_or_field_typed(resolved.symbol, expr.span);
-                subtype::substitute_owner_type_args(
+                subtype::substitute_owner_type_args_with_self(
                     self.types,
                     self.symbols,
                     resolved.owner,
                     &resolved.owner_type_args,
+                    self_ty,
                     raw_ty,
                 )
             }
@@ -1535,17 +1603,26 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                     ));
                     return self.types.error();
                 };
+                self.check_symbol_visibility(
+                    getter_id,
+                    resolved.owner,
+                    prop_name,
+                    property.span(),
+                    access.recv_ty,
+                    access.is_super_or_static,
+                );
                 self.ensure_fn_return_resolved(getter_id, expr.span);
                 let raw_ty = self
                     .symbols
                     .get(resolved.symbol)
                     .ty
                     .unwrap_or_else(|| self.types.error());
-                subtype::substitute_owner_type_args(
+                subtype::substitute_owner_type_args_with_self(
                     self.types,
                     self.symbols,
                     resolved.owner,
                     &resolved.owner_type_args,
+                    self_ty,
                     raw_ty,
                 )
             }
@@ -1553,13 +1630,13 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         }
     }
 
-    /// Resolves a member lookup on `target.property` and emits diagnostics on unknown/mismatched members.
+    /// Resolves a member lookup on `target.property` and emits diagnostics on unknown/mismatched/inaccessible members.
     fn resolve_member_access(
         &mut self,
         expr: &'ast Expr,
         target: &'ast Expr,
         property: &MemberProperty,
-    ) -> Option<subtype::ResolvedMember> {
+    ) -> Option<MemberAccessResult> {
         let prop_name = member_prop_name(property);
 
         // `super.member`
@@ -1614,7 +1691,24 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 return None;
             };
             self.module.set_span_symbol(property.span(), found.symbol);
-            return Some(found);
+            if !matches!(
+                self.symbols.get(found.symbol).kind,
+                SymbolKind::Accessor { .. }
+            ) {
+                self.check_symbol_visibility(
+                    found.symbol,
+                    found.owner,
+                    prop_name,
+                    property.span(),
+                    None,
+                    true,
+                );
+            }
+            return Some(MemberAccessResult {
+                resolved: found,
+                recv_ty: None,
+                is_super_or_static: true,
+            });
         }
 
         // Static / Enum variant access `TypeName.member`.
@@ -1666,7 +1760,24 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                         return None;
                     }
                     self.module.set_span_symbol(property.span(), found.symbol);
-                    return Some(found);
+                    if !matches!(
+                        self.symbols.get(found.symbol).kind,
+                        SymbolKind::Accessor { .. }
+                    ) {
+                        self.check_symbol_visibility(
+                            found.symbol,
+                            found.owner,
+                            prop_name,
+                            property.span(),
+                            None,
+                            true,
+                        );
+                    }
+                    return Some(MemberAccessResult {
+                        resolved: found,
+                        recv_ty: None,
+                        is_super_or_static: true,
+                    });
                 }
             }
         }
@@ -1706,7 +1817,116 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             return None;
         }
         self.module.set_span_symbol(property.span(), found.symbol);
-        Some(found)
+        if !matches!(
+            self.symbols.get(found.symbol).kind,
+            SymbolKind::Accessor { .. }
+        ) {
+            self.check_symbol_visibility(
+                found.symbol,
+                found.owner,
+                prop_name,
+                property.span(),
+                Some(recv_ty),
+                false,
+            );
+        }
+        Some(MemberAccessResult {
+            resolved: found,
+            recv_ty: Some(recv_ty),
+            is_super_or_static: false,
+        })
+    }
+
+    /// Checks whether `member_sym` is accessible from the current context and emits `E1005` on violation.
+    #[allow(clippy::too_many_arguments)]
+    fn check_symbol_visibility(
+        &mut self,
+        member_sym: SymbolId,
+        member_owner: SymbolId,
+        member_name: &str,
+        err_span: Span,
+        recv_ty: Option<TyId>,
+        is_super_or_static: bool,
+    ) -> bool {
+        let m_sym = self.symbols.get(member_sym);
+        let vis = m_sym.visibility;
+        let decl_file_id = m_sym.file_id;
+        let decl_span = m_sym.span;
+        let caller_owner = self.caller_owner_sym();
+        if subtype::is_member_accessible(
+            self.types,
+            self.symbols,
+            self.prelude,
+            vis,
+            member_owner,
+            caller_owner,
+            recv_ty,
+            is_super_or_static,
+        ) {
+            return true;
+        }
+        let owner_name = self.symbols.get(member_owner).name.clone();
+        self.diagnostics.push(diagnostic::inaccessible_member(
+            self.file_id,
+            err_span,
+            &owner_name,
+            member_name,
+            subtype::visibility_label(vis),
+            decl_file_id,
+            decl_span,
+        ));
+        false
+    }
+
+    /// Checks setter visibility for compound assignment or increment/decrement on an accessor target.
+    fn check_target_setter_visibility(&mut self, target: &'ast Expr) {
+        let ExprKind::Member {
+            target: recv,
+            property,
+            is_optional: false,
+        } = &unwrap_parens(target).kind
+        else {
+            return;
+        };
+        let Some(Resolution::Member(member_id)) = self.module.resolution(unwrap_parens(target).id)
+        else {
+            return;
+        };
+        let SymbolKind::Accessor {
+            owner,
+            setter: Some(setter_id),
+            ..
+        } = self.symbols.get(member_id).kind
+        else {
+            return;
+        };
+        let is_super_or_static = matches!(recv.kind, ExprKind::Super)
+            || (matches!(recv.kind, ExprKind::Ident(_))
+                && matches!(
+                    self.module.resolution(recv.id),
+                    Some(Resolution::Symbol(sym_id))
+                        if matches!(
+                            self.symbols.get(sym_id).kind,
+                            SymbolKind::Struct { .. }
+                                | SymbolKind::Class { .. }
+                                | SymbolKind::Enum { .. }
+                        )
+                ));
+        let recv_ty = if is_super_or_static {
+            None
+        } else {
+            self.module
+                .node_type(recv.id)
+                .map(|t| self.state.infer.resolve_shallow(self.types, t))
+        };
+        self.check_symbol_visibility(
+            setter_id,
+            owner,
+            member_prop_name(property),
+            property.span(),
+            recv_ty,
+            is_super_or_static,
+        );
     }
 
     /// Type-checks an index expression `target[index]`, applying `MustBeInt` to integer indices.
@@ -1964,7 +2184,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         };
 
         self.record_node_type(callee.id, base_ty);
-        if let Some((ctor_id, ctor_fn_ty)) = self.find_inherited_constructor(base_ty) {
+        if let Some((ctor_id, _ctor_owner, ctor_fn_ty)) = self.find_inherited_constructor(base_ty) {
             self.module
                 .set_resolution(callee.id, Resolution::Member(ctor_id));
             self.check_call_args(expr.span, &ctor_fn_ty, args);
@@ -2071,6 +2291,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
 
         if is_struct {
             if let Some(ctor_id) = own_ctor {
+                self.check_symbol_visibility(ctor_id, sym_id, "constructor", expr.span, None, true);
                 let raw_sig = self
                     .symbols
                     .get(ctor_id)
@@ -2111,7 +2332,17 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         }
 
         if is_class {
-            if let Some((ctor_id, ctor_fn_ty)) = self.find_inherited_constructor(instance_ty) {
+            if let Some((ctor_id, ctor_owner, ctor_fn_ty)) =
+                self.find_inherited_constructor(instance_ty)
+            {
+                self.check_symbol_visibility(
+                    ctor_id,
+                    ctor_owner,
+                    "constructor",
+                    expr.span,
+                    None,
+                    true,
+                );
                 self.module
                     .set_resolution(expr.id, Resolution::Member(ctor_id));
                 self.check_call_args(expr.span, &ctor_fn_ty, args);
@@ -2138,8 +2369,11 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         instance_ty
     }
 
-    /// Walks a class inheritance chain to find the nearest explicit constructor, substituting type arguments.
-    fn find_inherited_constructor(&mut self, class_ty: TyId) -> Option<(SymbolId, FunctionTy)> {
+    /// Walks a class inheritance chain to find the nearest explicit constructor, returning `(ctor_id, owner_sym, fn_ty)`.
+    fn find_inherited_constructor(
+        &mut self,
+        class_ty: TyId,
+    ) -> Option<(SymbolId, SymbolId, FunctionTy)> {
         let mut visited = HashSet::new();
         let mut current = class_ty;
 
@@ -2169,7 +2403,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                     raw_sig,
                 );
                 if let Ty::Function(fn_ty) = self.types.get(sub_sig).clone() {
-                    return Some((ctor_id, fn_ty));
+                    return Some((ctor_id, symbol, fn_ty));
                 }
                 return None;
             }
@@ -2233,6 +2467,12 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             if arg.is_spread {
                 let arr_ty = self.prelude.array_ty(self.types, param.ty);
                 self.check_expr(&arg.expr, arr_ty);
+            } else if param.is_question_optional {
+                if let Some(inner_ty) = self.prelude.as_option(self.types, param.ty) {
+                    self.check_question_optional_arg(&arg.expr, param.ty, inner_ty);
+                } else {
+                    self.check_expr(&arg.expr, param.ty);
+                }
             } else {
                 self.check_expr(&arg.expr, param.ty);
             }
@@ -2391,6 +2631,10 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                         }
                     }
 
+                    self.check_symbol_visibility(
+                        field_sym, struct_sym, f_name, name.span, None, true,
+                    );
+
                     let raw_field_ty = self.ensure_var_or_field_typed(field_sym, *span);
                     let field_ty = subtype::substitute_owner_type_args(
                         self.types,
@@ -2411,18 +2655,58 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                                 self.symbols.lookup(self.state.current_scope, f_name)
                             {
                                 self.module.set_span_symbol(name.span, local_sym);
-                                let local_ty = self.ensure_var_or_field_typed(local_sym, name.span);
-                                self.state.infer.check_assignable(
-                                    self.types,
-                                    self.symbols,
-                                    self.prelude,
-                                    self.diagnostics,
-                                    self.file_id,
-                                    self.options.pointer_width,
-                                    local_ty,
-                                    field_ty,
-                                    name.span,
-                                );
+                                let local_kind = self.symbols.get(local_sym).kind.clone();
+                                match local_kind {
+                                    SymbolKind::Struct { .. }
+                                    | SymbolKind::Class { .. }
+                                    | SymbolKind::Interface { .. }
+                                    | SymbolKind::Enum { .. }
+                                    | SymbolKind::TypeAlias { .. } => {
+                                        self.diagnostics
+                                            .push(diagnostic::invalid_cast_or_operator(
+                                            self.file_id,
+                                            name.span,
+                                            format!(
+                                                "Type `{}` cannot be used as a value expression",
+                                                f_name
+                                            ),
+                                        ));
+                                    }
+                                    SymbolKind::Function { .. } => {
+                                        self.ensure_fn_return_resolved(local_sym, name.span);
+                                        let local_ty = self
+                                            .symbols
+                                            .get(local_sym)
+                                            .ty
+                                            .unwrap_or_else(|| self.types.error());
+                                        self.state.infer.check_assignable(
+                                            self.types,
+                                            self.symbols,
+                                            self.prelude,
+                                            self.diagnostics,
+                                            self.file_id,
+                                            self.options.pointer_width,
+                                            local_ty,
+                                            field_ty,
+                                            name.span,
+                                        );
+                                    }
+                                    _ => {
+                                        let local_ty =
+                                            self.ensure_var_or_field_typed(local_sym, name.span);
+                                        self.state.infer.check_assignable(
+                                            self.types,
+                                            self.symbols,
+                                            self.prelude,
+                                            self.diagnostics,
+                                            self.file_id,
+                                            self.options.pointer_width,
+                                            local_ty,
+                                            field_ty,
+                                            name.span,
+                                        );
+                                    }
+                                }
                             } else {
                                 self.diagnostics.push(diagnostic::undefined_symbol(
                                     self.file_id,
@@ -2624,6 +2908,207 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         }
         out_ty
     }
+
+    /// Checks `None`, `Option.None`, `Some(v)`, or `Option.Some(v)` contextually under `Option<inner_ty>`.
+    fn try_check_option_variant(
+        &mut self,
+        expr: &'ast Expr,
+        opt_ty: TyId,
+        inner_ty: TyId,
+    ) -> Option<TyId> {
+        match &expr.kind {
+            ExprKind::Ident(id)
+                if self.symbols.lookup(self.state.current_scope, id.as_str())
+                    == Some(self.prelude.option_none) =>
+            {
+                self.module
+                    .set_resolution(expr.id, Resolution::EnumVariant(self.prelude.option_none));
+                self.module
+                    .set_span_symbol(id.span, self.prelude.option_none);
+                Some(self.record_node_type(expr.id, opt_ty))
+            }
+            ExprKind::Member {
+                target,
+                property: MemberProperty::Ident(prop),
+                is_optional: false,
+            } if matches!(
+                &target.kind,
+                ExprKind::Ident(id)
+                    if self.symbols.lookup(self.state.current_scope, id.as_str())
+                        == Some(self.prelude.option)
+                    && prop.as_str() == "None"
+            ) =>
+            {
+                if let ExprKind::Ident(id) = &target.kind {
+                    self.module
+                        .set_resolution(target.id, Resolution::Symbol(self.prelude.option));
+                    self.module.set_span_symbol(id.span, self.prelude.option);
+                }
+                self.record_node_type(target.id, opt_ty);
+                self.module
+                    .set_resolution(expr.id, Resolution::EnumVariant(self.prelude.option_none));
+                self.module
+                    .set_span_symbol(prop.span, self.prelude.option_none);
+                Some(self.record_node_type(expr.id, opt_ty))
+            }
+            ExprKind::Call { callee, args, .. } => {
+                let matched_some = match &callee.kind {
+                    ExprKind::Ident(id)
+                        if self.symbols.lookup(self.state.current_scope, id.as_str())
+                            == Some(self.prelude.option_some) =>
+                    {
+                        self.module
+                            .set_span_symbol(id.span, self.prelude.option_some);
+                        true
+                    }
+                    ExprKind::Member {
+                        target,
+                        property: MemberProperty::Ident(prop),
+                        is_optional: false,
+                    } if matches!(
+                        &target.kind,
+                        ExprKind::Ident(id)
+                            if self.symbols.lookup(self.state.current_scope, id.as_str())
+                                == Some(self.prelude.option)
+                            && prop.as_str() == "Some"
+                    ) =>
+                    {
+                        if let ExprKind::Ident(id) = &target.kind {
+                            self.module
+                                .set_resolution(target.id, Resolution::Symbol(self.prelude.option));
+                            self.module.set_span_symbol(id.span, self.prelude.option);
+                        }
+                        self.record_node_type(target.id, opt_ty);
+                        self.module
+                            .set_span_symbol(prop.span, self.prelude.option_some);
+                        true
+                    }
+                    _ => false,
+                };
+                if !matched_some {
+                    return None;
+                }
+                self.module
+                    .set_resolution(callee.id, Resolution::EnumVariant(self.prelude.option_some));
+                self.record_node_type(callee.id, opt_ty);
+                self.module
+                    .set_generic_instantiation(expr.id, vec![inner_ty]);
+                if args.len() != 1 {
+                    self.diagnostics.push(diagnostic::argument_count_mismatch(
+                        self.file_id,
+                        expr.span,
+                        format!(
+                            "Variant `Option.Some` expects 1 argument, got {}",
+                            args.len()
+                        ),
+                    ));
+                    for arg in args {
+                        self.synth_expr(&arg.expr);
+                    }
+                } else {
+                    self.check_expr(&args[0].expr, inner_ty);
+                }
+                Some(self.record_node_type(expr.id, opt_ty))
+            }
+            _ => None,
+        }
+    }
+
+    /// Checks an argument passed to an `x?: T` (`Option<T>`) parameter, allowing limited `T -> Option<T>` lifting.
+    fn check_question_optional_arg(&mut self, arg_expr: &'ast Expr, opt_ty: TyId, inner_ty: TyId) {
+        if is_null_literal(arg_expr) || self.is_option_variant_expr(arg_expr) {
+            self.check_expr(arg_expr, opt_ty);
+            return;
+        }
+        if is_contextual_value_expr(arg_expr) {
+            self.check_expr(arg_expr, inner_ty);
+            return;
+        }
+        let raw_ty = self.synth_expr(arg_expr);
+        let found = self.state.infer.resolve_shallow(self.types, raw_ty);
+        if self.types.is_error(found)
+            || found == self.types.never()
+            || subtype::is_assignable(self.types, self.symbols, self.prelude, found, opt_ty)
+        {
+            return;
+        }
+        self.state.infer.check_assignable(
+            self.types,
+            self.symbols,
+            self.prelude,
+            self.diagnostics,
+            self.file_id,
+            self.options.pointer_width,
+            found,
+            inner_ty,
+            arg_expr.span,
+        );
+    }
+
+    /// Returns `true` if `expr` is `None`, `Some(...)`, `Option.None`, or `Option.Some(...)`.
+    fn is_option_variant_expr(&self, expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::Parenthesized(inner) => self.is_option_variant_expr(inner),
+            ExprKind::Ident(id) => {
+                matches!(
+                    self.symbols.lookup(self.state.current_scope, id.as_str()),
+                    Some(sym) if sym == self.prelude.option_none
+                )
+            }
+            ExprKind::Member {
+                target,
+                property: MemberProperty::Ident(prop),
+                is_optional: false,
+            } => {
+                matches!(&target.kind, ExprKind::Ident(id)
+                    if self.symbols.lookup(self.state.current_scope, id.as_str()) == Some(self.prelude.option)
+                    && prop.as_str() == "None")
+            }
+            ExprKind::Call { callee, .. } => match &callee.kind {
+                ExprKind::Ident(id) => {
+                    matches!(
+                        self.symbols.lookup(self.state.current_scope, id.as_str()),
+                        Some(sym) if sym == self.prelude.option_some
+                    )
+                }
+                ExprKind::Member {
+                    target,
+                    property: MemberProperty::Ident(prop),
+                    is_optional: false,
+                } => {
+                    matches!(&target.kind, ExprKind::Ident(id)
+                        if self.symbols.lookup(self.state.current_scope, id.as_str()) == Some(self.prelude.option)
+                        && prop.as_str() == "Some")
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+}
+
+/// Returns `true` if `expr` requires downward contextual typing (literals, collections, lambdas, ternaries).
+fn is_contextual_value_expr(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Parenthesized(inner) => is_contextual_value_expr(inner),
+        ExprKind::Literal(lit) => {
+            matches!(lit.kind, LiteralKind::Integer(_) | LiteralKind::Float(_))
+        }
+        ExprKind::UnaryPrefix {
+            op: PrefixUnaryOp::Minus,
+            target,
+        } => matches!(
+            &target.kind,
+            ExprKind::Literal(lit) if matches!(lit.kind, LiteralKind::Integer(_))
+        ),
+        ExprKind::Array(_) | ExprKind::Object(_) | ExprKind::ArrowFunction(_) => true,
+        ExprKind::Ternary {
+            then_expr,
+            else_expr,
+            ..
+        } => is_contextual_value_expr(then_expr) || is_contextual_value_expr(else_expr),
+        _ => false,
+    }
 }
 
 /// Returns the identifier string of a [`MemberProperty`].
@@ -2632,6 +3117,14 @@ fn member_prop_name(prop: &MemberProperty) -> &str {
         MemberProperty::Ident(id) => id.as_str(),
         MemberProperty::Private(pid) => pid.as_str(),
     }
+}
+
+/// Unwraps parenthesized wrappers around an expression.
+fn unwrap_parens(mut expr: &Expr) -> &Expr {
+    while let ExprKind::Parenthesized(inner) = &expr.kind {
+        expr = inner;
+    }
+    expr
 }
 
 /// Returns `true` if `expr` (ignoring parentheses) is a `null` literal.

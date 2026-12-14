@@ -14,7 +14,7 @@ use crate::model::ModuleSema;
 use crate::prelude::PreludeSymbols;
 use crate::resolve::int_range;
 use crate::subtype;
-use crate::symbol::{SymbolId, SymbolTable};
+use crate::symbol::{SymbolId, SymbolKind, SymbolTable};
 use crate::types::{
     AnonFieldTy, AnonMethodTy, FnParamTy, FunctionTy, InferVarId, PrimitiveTy, Ty, TyId,
     TypeInterner, TypePredicateTy,
@@ -434,28 +434,28 @@ impl InferContext {
         a: TyId,
         b: TyId,
         _span: Span,
-    ) -> Result<TyId, ()> {
+    ) -> Option<TyId> {
         let a = self.resolve_shallow(types, a);
         let b = self.resolve_shallow(types, b);
 
         if a == b {
-            return Ok(a);
+            return Some(a);
         }
         if types.is_error(a) || types.is_error(b) {
-            return Ok(types.error());
+            return Some(types.error());
         }
         if a == types.never() {
-            return Ok(b);
+            return Some(b);
         }
         if b == types.never() {
-            return Ok(a);
+            return Some(a);
         }
 
         // Unify the shallow-resolved pair `(a, b)`:
         // - TypeVar: union with another TypeVar, link to IntLiteral, or bind after an occurs check.
         // - IntLiteral: merge IntLiteral constraints/sites, or bind and range-check against Primitive.
         // - Compound types (Named/FixedArray/Tuple/Pointer/Reference/Function): unify recursively on matching shape.
-        // - All other mismatched pairs fail with `Err(())`.
+        // - All other mismatched pairs fail with `None`.
         match (types.get(a).clone(), types.get(b).clone()) {
             (Ty::TypeVar(va), Ty::TypeVar(vb)) => {
                 let ra = self.find(va);
@@ -463,34 +463,34 @@ impl InferContext {
                 if ra != rb {
                     self.nodes[rb.as_usize()] = InferNode::Link(ra);
                 }
-                Ok(self.var_ty_ids[ra.as_usize()])
+                Some(self.var_ty_ids[ra.as_usize()])
             }
             (Ty::TypeVar(va), _) => {
                 let ra = self.find(va);
                 if self.occurs_in(types, ra, b) {
-                    return Err(());
+                    return None;
                 }
                 if let Ty::IntLiteral(vb) = types.get(b) {
                     let rb = self.find(*vb);
                     self.nodes[ra.as_usize()] = InferNode::Link(rb);
-                    Ok(self.var_ty_ids[rb.as_usize()])
+                    Some(self.var_ty_ids[rb.as_usize()])
                 } else {
                     self.nodes[ra.as_usize()] = InferNode::Resolved(b);
-                    Ok(b)
+                    Some(b)
                 }
             }
             (_, Ty::TypeVar(vb)) => {
                 let rb = self.find(vb);
                 if self.occurs_in(types, rb, a) {
-                    return Err(());
+                    return None;
                 }
                 if let Ty::IntLiteral(va) = types.get(a) {
                     let ra = self.find(*va);
                     self.nodes[rb.as_usize()] = InferNode::Link(ra);
-                    Ok(self.var_ty_ids[ra.as_usize()])
+                    Some(self.var_ty_ids[ra.as_usize()])
                 } else {
                     self.nodes[rb.as_usize()] = InferNode::Resolved(a);
-                    Ok(a)
+                    Some(a)
                 }
             }
             (Ty::IntLiteral(va), Ty::IntLiteral(vb)) => {
@@ -519,7 +519,7 @@ impl InferContext {
                         literals: combined,
                     };
                 }
-                Ok(self.var_ty_ids[ra.as_usize()])
+                Some(self.var_ty_ids[ra.as_usize()])
             }
             (Ty::IntLiteral(v), Ty::Primitive(p)) => {
                 self.bind_int_literal_to_primitive(types, diagnostics, file_id, pointer_width, v, p)
@@ -550,7 +550,7 @@ impl InferContext {
                         _span,
                     )?);
                 }
-                Ok(types.intern_named(sa, unified_args))
+                Some(types.intern_named(sa, unified_args))
             }
             (Ty::FixedArray { elem: ea, len: la }, Ty::FixedArray { elem: eb, len: lb })
                 if la == lb =>
@@ -565,7 +565,7 @@ impl InferContext {
                     eb,
                     _span,
                 )?;
-                Ok(types.intern_fixed_array(elem, la))
+                Some(types.intern_fixed_array(elem, la))
             }
             (Ty::Tuple(ea), Ty::Tuple(eb)) if ea.len() == eb.len() => {
                 let mut elems = Vec::with_capacity(ea.len());
@@ -581,7 +581,7 @@ impl InferContext {
                         _span,
                     )?);
                 }
-                Ok(types.intern_tuple(elems))
+                Some(types.intern_tuple(elems))
             }
             (
                 Ty::Pointer {
@@ -603,7 +603,7 @@ impl InferContext {
                     eb,
                     _span,
                 )?;
-                Ok(types.intern_pointer(elem, ca))
+                Some(types.intern_pointer(elem, ca))
             }
             (
                 Ty::Reference {
@@ -625,7 +625,7 @@ impl InferContext {
                     eb,
                     _span,
                 )?;
-                Ok(types.intern_reference(elem, ca))
+                Some(types.intern_reference(elem, ca))
             }
             (Ty::Function(fa), Ty::Function(fb))
                 if fa.type_param_count == fb.type_param_count
@@ -635,10 +635,11 @@ impl InferContext {
                 let mut params = Vec::with_capacity(fa.params.len());
                 for (pa, pb) in fa.params.iter().zip(fb.params.iter()) {
                     if pa.is_optional != pb.is_optional
+                        || pa.is_question_optional != pb.is_question_optional
                         || pa.is_rest != pb.is_rest
                         || pa.is_readonly != pb.is_readonly
                     {
-                        return Err(());
+                        return None;
                     }
                     let ty = self.unify(
                         types,
@@ -653,6 +654,7 @@ impl InferContext {
                     params.push(FnParamTy {
                         ty,
                         is_optional: pa.is_optional,
+                        is_question_optional: pa.is_question_optional,
                         is_rest: pa.is_rest,
                         is_readonly: pa.is_readonly,
                     });
@@ -685,9 +687,9 @@ impl InferContext {
                         })
                     }
                     (None, None) => None,
-                    _ => return Err(()),
+                    _ => return None,
                 };
-                Ok(types.intern_function(FunctionTy {
+                Some(types.intern_function(FunctionTy {
                     type_param_count: fa.type_param_count,
                     params,
                     is_variadic: fa.is_variadic,
@@ -695,7 +697,7 @@ impl InferContext {
                     type_predicate: pred,
                 }))
             }
-            _ => Err(()),
+            _ => None,
         }
     }
 
@@ -741,9 +743,39 @@ impl InferContext {
                 to,
                 span,
             )
-            .is_ok()
+            .is_some()
         {
             return true;
+        }
+
+        // When the target is an interface and assignment failed, re-run conformance to surface detailed `E2010` diagnostics instead of a generic `E2001` mismatch.
+        if let Ty::Named {
+            symbol: iface_sym,
+            type_args: iface_args,
+        } = types.get(to).clone()
+        {
+            if matches!(symbols.get(iface_sym).kind, SymbolKind::Interface { .. }) {
+                if let Err(reasons) = subtype::check_interface_conformance(
+                    types,
+                    symbols,
+                    prelude,
+                    from,
+                    iface_sym,
+                    &iface_args,
+                ) {
+                    let msg = reasons.into_iter().next().unwrap_or_else(|| {
+                        let expected_str = types.format_ty(to, symbols);
+                        let found_str = types.format_ty(from, symbols);
+                        format!(
+                            "Type `{}` does not implement interface `{}`",
+                            found_str, expected_str
+                        )
+                    });
+                    diagnostics.push(diagnostic::interface_conformance_error(file_id, span, msg));
+                    return false;
+                }
+                return true;
+            }
         }
 
         let expected_str = types.format_ty(to, symbols);
@@ -834,14 +866,14 @@ impl InferContext {
         pointer_width: PointerWidth,
         var: InferVarId,
         prim: PrimitiveTy,
-    ) -> Result<TyId, ()> {
+    ) -> Option<TyId> {
         let root = self.find(var);
         let (constraint, literals) = match self.nodes[root.as_usize()].clone() {
             InferNode::IntLiteral {
                 constraint,
                 literals,
             } => (constraint, literals),
-            _ => return Err(()),
+            _ => return None,
         };
 
         if prim.is_integer() {
@@ -860,16 +892,16 @@ impl InferContext {
             }
             let prim_ty = types.primitive(prim);
             self.nodes[root.as_usize()] = InferNode::Resolved(prim_ty);
-            Ok(prim_ty)
+            Some(prim_ty)
         } else if prim.is_float() {
             if constraint == IntConstraint::MustBeInt {
-                return Err(());
+                return None;
             }
             let prim_ty = types.primitive(prim);
             self.nodes[root.as_usize()] = InferNode::Resolved(prim_ty);
-            Ok(prim_ty)
+            Some(prim_ty)
         } else {
-            Err(())
+            None
         }
     }
 

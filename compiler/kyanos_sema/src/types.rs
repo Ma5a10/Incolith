@@ -289,6 +289,7 @@ pub struct AnonMethodTy {
 pub struct FnParamTy {
     pub ty: TyId,
     pub is_optional: bool,
+    pub is_question_optional: bool,
     pub is_rest: bool,
     pub is_readonly: bool,
 }
@@ -300,6 +301,7 @@ impl FnParamTy {
         Self {
             ty,
             is_optional: false,
+            is_question_optional: false,
             is_rest: false,
             is_readonly: false,
         }
@@ -760,14 +762,21 @@ impl TypeInterner {
                         let rest = if p.is_rest { "..." } else { "" };
                         let ro = if p.is_readonly { "readonly " } else { "" };
                         let opt = if p.is_optional { "?" } else { "" };
-                        format!(
-                            "{}{}arg{}{}: {}",
-                            rest,
-                            ro,
-                            idx,
-                            opt,
+                        let ty_str = if p.is_question_optional {
+                            match self.get(p.ty) {
+                                Ty::Named { symbol, type_args }
+                                    if symbols.get(*symbol).is_builtin
+                                        && symbols.get(*symbol).name == "Option"
+                                        && type_args.len() == 1 =>
+                                {
+                                    self.format_ty(type_args[0], symbols)
+                                }
+                                _ => self.format_ty(p.ty, symbols),
+                            }
+                        } else {
                             self.format_ty(p.ty, symbols)
-                        )
+                        };
+                        format!("{}{}arg{}{}: {}", rest, ro, idx, opt, ty_str)
                     })
                     .collect();
                 if func.is_variadic {

@@ -15,9 +15,9 @@ use kyanos_ast::{
     ClassMember, ConstructorDecl, Decl, DeclKind, EnumDecl, EnumVariant, ExportKind, Expr,
     ExprKind, ExternBlockDecl, ExternFunctionDecl, ExternMember, ExternParameterList, FunctionDecl,
     GetterSetterDecl, InterfaceDecl, InterfaceMember, LiteralKind, MethodDecl, Parameter,
-    ParameterList, PrefixUnaryOp, Program, ReturnType, SingleExternDecl, SourceElement, Span,
-    StmtKind, StructDecl, StructMember, Type, TypeAliasDecl, TypeKind, TypeParameters,
-    TypeReference, VarModifier,
+    ParameterList, PrefixUnaryOp, Program, RestParameter, ReturnType, SingleExternDecl,
+    SourceElement, Span, StmtKind, StructDecl, StructMember, Type, TypeAliasDecl, TypeKind,
+    TypeParameters, TypeReference, VarModifier, VariableStmt,
 };
 use kyanos_diag::{DiagnosticBag, FileId};
 
@@ -105,8 +105,8 @@ pub(crate) fn resolve_module<'a>(
                     );
                 }
             }
-            SourceElement::Stmt(stmt) => {
-                if let StmtKind::Decl(d) = &stmt.kind {
+            SourceElement::Stmt(stmt) => match &stmt.kind {
+                StmtKind::Decl(d) => {
                     collect_ast_lookup_decl(
                         d,
                         collected,
@@ -115,7 +115,11 @@ pub(crate) fn resolve_module<'a>(
                         &mut type_alias_decls,
                     );
                 }
-            }
+                StmtKind::Variable(vs) if vs.modifier == VarModifier::Const => {
+                    collect_ast_lookup_const_var(vs, module, &mut const_exprs);
+                }
+                _ => {}
+            },
             SourceElement::Import(_) => {}
         }
     }
@@ -146,13 +150,13 @@ pub(crate) fn resolve_module<'a>(
 
 /// Resolves an AST `Type` node in Pass 3 using Pass 2's resolution and constant evaluation rules.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn resolve_type_in_scope<'a>(
+pub(crate) fn resolve_type_in_scope(
     types: &mut TypeInterner,
     symbols: &mut SymbolTable,
     prelude: &PreludeSymbols,
     module: &mut ModuleSema,
     diagnostics: &mut DiagnosticBag,
-    const_exprs: &HashMap<SymbolId, &'a Expr>,
+    const_exprs: &HashMap<SymbolId, &Expr>,
     options: SemaOptions,
     file_id: FileId,
     root_scope: ScopeId,
@@ -179,18 +183,46 @@ pub(crate) fn resolve_type_in_scope<'a>(
         type_alias_stack: Vec::new(),
         reported_alias_cycles: HashSet::new(),
     };
-    resolver.resolve_type(ast_ty, scope, owner_ctx)
+    let ty_id = resolver.resolve_type(ast_ty, scope, owner_ctx);
+    check_object_safe_type(
+        resolver.types,
+        resolver.symbols,
+        resolver.diagnostics,
+        file_id,
+        ty_id,
+        ast_ty.span,
+    );
+    ty_id
+}
+
+/// Checks whether a resolved dynamic type contains a non-object-safe interface and emits `E2010`.
+pub(crate) fn check_object_safe_type(
+    types: &TypeInterner,
+    symbols: &SymbolTable,
+    diagnostics: &mut DiagnosticBag,
+    file_id: FileId,
+    ty_id: TyId,
+    span: Span,
+) {
+    if let Some((_, reason)) = crate::subtype::find_non_object_safe_interface(types, symbols, ty_id)
+    {
+        diagnostics.push(
+            diagnostic::interface_conformance_error(file_id, span, reason).with_hint(
+                "Interfaces referencing `Self` or declaring generic methods can only be used in generic constraints (`<T extends ...>`) or `implements` clauses.",
+            ),
+        );
+    }
 }
 
 /// Resolves generic type arguments in Pass 3 against `type_params`, filling defaults.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn resolve_type_args_in_scope<'a>(
+pub(crate) fn resolve_type_args_in_scope(
     types: &mut TypeInterner,
     symbols: &mut SymbolTable,
     prelude: &PreludeSymbols,
     module: &mut ModuleSema,
     diagnostics: &mut DiagnosticBag,
-    const_exprs: &HashMap<SymbolId, &'a Expr>,
+    const_exprs: &HashMap<SymbolId, &Expr>,
     options: SemaOptions,
     file_id: FileId,
     root_scope: ScopeId,
@@ -220,14 +252,28 @@ pub(crate) fn resolve_type_args_in_scope<'a>(
         type_alias_stack: Vec::new(),
         reported_alias_cycles: HashSet::new(),
     };
-    resolver.resolve_type_args(
+    let resolved = resolver.resolve_type_args(
         target_name,
         type_params,
         ast_args,
         err_span,
         scope,
         owner_ctx,
-    )
+    );
+    for (idx, &arg_ty) in resolved.iter().enumerate() {
+        let arg_span = ast_args
+            .and_then(|args| args.get(idx))
+            .map_or(err_span, |t| t.span);
+        check_object_safe_type(
+            resolver.types,
+            resolver.symbols,
+            resolver.diagnostics,
+            file_id,
+            arg_ty,
+            arg_span,
+        );
+    }
+    resolved
 }
 
 /// Indexes `type` aliases and top-level `const` initializers from a declaration for Pass 2 lookup.
@@ -245,15 +291,24 @@ fn collect_ast_lookup_decl<'a>(
             }
         }
         DeclKind::Variable(var_stmt) if var_stmt.modifier == VarModifier::Const => {
-            for vd in &var_stmt.declarations {
-                if let (BindingTarget::Ident(ident), Some(init)) = (&vd.target, &vd.init) {
-                    if let Some(sym_id) = module.span_symbol(ident.span) {
-                        const_exprs.insert(sym_id, init);
-                    }
-                }
-            }
+            collect_ast_lookup_const_var(var_stmt, module, const_exprs);
         }
         _ => {}
+    }
+}
+
+/// Indexes top-level `const` initializers from a variable statement for compile-time lookup.
+fn collect_ast_lookup_const_var<'a>(
+    var_stmt: &'a VariableStmt,
+    module: &ModuleSema,
+    const_exprs: &mut HashMap<SymbolId, &'a Expr>,
+) {
+    for vd in &var_stmt.declarations {
+        if let (BindingTarget::Ident(ident), Some(init)) = (&vd.target, &vd.init) {
+            if let Some(sym_id) = module.span_symbol(ident.span) {
+                const_exprs.insert(sym_id, init);
+            }
+        }
     }
 }
 
@@ -285,7 +340,13 @@ impl<'a, 'b> Resolver<'a, 'b> {
         // Stage 2.2: Resolve type-parameter constraints/defaults and all `type` aliases first
         // so forward references and cyclic aliases are handled cleanly.
         self.resolve_all_decl_type_params(program);
-        let alias_ids: Vec<SymbolId> = self.type_alias_decls.keys().copied().collect();
+        let alias_ids: Vec<SymbolId> = self
+            .collected
+            .ordered_decls
+            .iter()
+            .copied()
+            .filter(|id| self.type_alias_decls.contains_key(id))
+            .collect();
         for alias_id in alias_ids {
             let span = self.symbols.get(alias_id).span;
             self.resolve_type_alias(alias_id, span);
@@ -301,6 +362,9 @@ impl<'a, 'b> Resolver<'a, 'b> {
 
         // Stage 2.5: Detect infinite-size recursive value types (`struct` and `enum`).
         self.check_recursive_value_types();
+
+        // Stage 2.6: Enforce Rust-style interface object safety on dynamic type positions.
+        self.check_dynamic_interface_object_safety(program);
     }
 
     // -------------------------------------------------------------------------
@@ -1853,23 +1917,83 @@ impl<'a, 'b> Resolver<'a, 'b> {
         scope: ScopeId,
         owner_ctx: Option<OwnerTypeCtx>,
     ) -> Vec<FnParamTy> {
-        let mut out =
-            Vec::with_capacity(param_list.params.len() + usize::from(param_list.rest.is_some()));
+        self.resolve_ast_params(
+            &param_list.params,
+            param_list.rest.as_ref(),
+            param_syms,
+            scope,
+            owner_ctx,
+        )
+    }
 
-        for (idx, param) in param_list.params.iter().enumerate() {
-            let ty_id = self.resolve_single_param_type(param, scope, owner_ctx);
+    /// Resolves types for an `extern` parameter list and updates parameter symbol entries.
+    fn resolve_extern_parameter_list(
+        &mut self,
+        param_list: &ExternParameterList,
+        param_syms: &[SymbolId],
+        scope: ScopeId,
+    ) -> Vec<FnParamTy> {
+        self.resolve_ast_params(
+            &param_list.params,
+            param_list.rest.as_ref(),
+            param_syms,
+            scope,
+            None,
+        )
+    }
+
+    /// Resolves parameter types, `?` optional normalization, and parameter-order constraints.
+    fn resolve_ast_params(
+        &mut self,
+        params: &[Parameter],
+        rest: Option<&RestParameter>,
+        param_syms: &[SymbolId],
+        scope: ScopeId,
+        owner_ctx: Option<OwnerTypeCtx>,
+    ) -> Vec<FnParamTy> {
+        let mut out = Vec::with_capacity(params.len() + usize::from(rest.is_some()));
+        let mut seen_optional = false;
+
+        for (idx, param) in params.iter().enumerate() {
+            if param.is_optional && param.default.is_some() {
+                self.diagnostics.push(diagnostic::invalid_declaration(
+                    self.file_id,
+                    param.span,
+                    "Parameter cannot have both `?` optional marker and a default value",
+                ));
+            }
+            let is_opt = param.is_optional || param.default.is_some();
+            if is_opt {
+                seen_optional = true;
+            } else if seen_optional {
+                self.diagnostics.push(diagnostic::invalid_declaration(
+                    self.file_id,
+                    param.span,
+                    "Required parameter cannot follow an optional parameter",
+                ));
+            }
+
+            let raw_ty = self.resolve_single_param_type(param, scope, owner_ctx);
+            let is_question_opt = param.is_optional && param.default.is_none();
+            let ty_id = if is_question_opt {
+                self.normalize_question_optional_type(raw_ty)
+            } else {
+                raw_ty
+            };
+
             if let Some(&sym_id) = param_syms.get(idx) {
                 self.symbols.get_mut(sym_id).ty = Some(ty_id);
             }
             out.push(FnParamTy {
                 ty: ty_id,
-                is_optional: param.is_optional || param.default.is_some(),
+                is_optional: is_opt,
+                is_question_optional: is_question_opt,
                 is_rest: false,
                 is_readonly: param.is_readonly,
             });
         }
 
-        if let Some(rest) = &param_list.rest {
+        if let Some(rest) = rest {
             let ty_id = if let Some(ty_node) = &rest.ty {
                 self.resolve_type(ty_node, scope, owner_ctx)
             } else {
@@ -1880,12 +2004,13 @@ impl<'a, 'b> Resolver<'a, 'b> {
                 ));
                 self.types.error()
             };
-            if let Some(&sym_id) = param_syms.get(param_list.params.len()) {
+            if let Some(&sym_id) = param_syms.get(params.len()) {
                 self.symbols.get_mut(sym_id).ty = Some(ty_id);
             }
             out.push(FnParamTy {
                 ty: ty_id,
                 is_optional: false,
+                is_question_optional: false,
                 is_rest: true,
                 is_readonly: false,
             });
@@ -1894,52 +2019,16 @@ impl<'a, 'b> Resolver<'a, 'b> {
         out
     }
 
-    /// Resolves types for an `extern` parameter list and updates parameter symbol entries.
-    fn resolve_extern_parameter_list(
-        &mut self,
-        param_list: &ExternParameterList,
-        param_syms: &[SymbolId],
-        scope: ScopeId,
-    ) -> Vec<FnParamTy> {
-        let mut out =
-            Vec::with_capacity(param_list.params.len() + usize::from(param_list.rest.is_some()));
-
-        for (idx, param) in param_list.params.iter().enumerate() {
-            let ty_id = self.resolve_single_param_type(param, scope, None);
-            if let Some(&sym_id) = param_syms.get(idx) {
-                self.symbols.get_mut(sym_id).ty = Some(ty_id);
-            }
-            out.push(FnParamTy {
-                ty: ty_id,
-                is_optional: param.is_optional || param.default.is_some(),
-                is_rest: false,
-                is_readonly: param.is_readonly,
-            });
+    /// Normalizes a `x?: T` optional parameter type to `Option<T>` without double-wrapping `T?`.
+    fn normalize_question_optional_type(&mut self, ty_id: TyId) -> TyId {
+        if ty_id.is_dummy()
+            || self.types.is_error(ty_id)
+            || self.prelude.as_option(self.types, ty_id).is_some()
+        {
+            ty_id
+        } else {
+            self.prelude.option_ty(self.types, ty_id)
         }
-
-        if let Some(rest) = &param_list.rest {
-            let ty_id = if let Some(ty_node) = &rest.ty {
-                self.resolve_type(ty_node, scope, None)
-            } else {
-                self.diagnostics.push(diagnostic::missing_type_annotation(
-                    self.file_id,
-                    rest.span,
-                    &format!("rest parameter `{}`", rest.name.as_str()),
-                ));
-                self.types.error()
-            };
-            if let Some(&sym_id) = param_syms.get(param_list.params.len()) {
-                self.symbols.get_mut(sym_id).ty = Some(ty_id);
-            }
-            out.push(FnParamTy {
-                ty: ty_id,
-                is_optional: false,
-                is_rest: true,
-                is_readonly: false,
-            });
-        }
-
-        out
     }
 
     /// Resolves a single parameter's type annotation or reports `E2007` if omitted.
@@ -2259,31 +2348,13 @@ impl<'a, 'b> Resolver<'a, 'b> {
                         m.type_parameters.as_ref(),
                         owner_ctx,
                     );
-                    let mut fn_params = Vec::with_capacity(
-                        m.params.params.len() + usize::from(m.params.rest.is_some()),
+                    let fn_params = self.resolve_ast_params(
+                        &m.params.params,
+                        m.params.rest.as_ref(),
+                        &[],
+                        m_scope,
+                        owner_ctx,
                     );
-                    for p in &m.params.params {
-                        let p_ty = self.resolve_single_param_type(p, m_scope, owner_ctx);
-                        fn_params.push(FnParamTy {
-                            ty: p_ty,
-                            is_optional: p.is_optional || p.default.is_some(),
-                            is_rest: false,
-                            is_readonly: p.is_readonly,
-                        });
-                    }
-                    if let Some(rest) = &m.params.rest {
-                        let r_ty = rest
-                            .ty
-                            .as_ref()
-                            .map(|t| self.resolve_type(t, m_scope, owner_ctx))
-                            .unwrap_or_else(|| self.types.error());
-                        fn_params.push(FnParamTy {
-                            ty: r_ty,
-                            is_optional: false,
-                            is_rest: true,
-                            is_readonly: false,
-                        });
-                    }
                     let (ret_ty, pred) = self.resolve_return_type(
                         Some(&m.return_type),
                         &m.params,
@@ -2321,11 +2392,30 @@ impl<'a, 'b> Resolver<'a, 'b> {
             self.create_temp_type_param_scope(scope, fn_ty.type_parameters.as_ref(), owner_ctx);
 
         let mut params = Vec::with_capacity(fn_ty.params.len());
+        let mut seen_optional = false;
         for p in &fn_ty.params {
-            let ty = self.resolve_type(&p.ty, fn_scope, owner_ctx);
+            if !p.is_rest {
+                if p.is_optional {
+                    seen_optional = true;
+                } else if seen_optional {
+                    self.diagnostics.push(diagnostic::invalid_declaration(
+                        self.file_id,
+                        p.span,
+                        "Required parameter cannot follow an optional parameter",
+                    ));
+                }
+            }
+            let raw_ty = self.resolve_type(&p.ty, fn_scope, owner_ctx);
+            let is_question_opt = p.is_optional && !p.is_rest;
+            let ty = if is_question_opt {
+                self.normalize_question_optional_type(raw_ty)
+            } else {
+                raw_ty
+            };
             params.push(FnParamTy {
                 ty,
                 is_optional: p.is_optional,
+                is_question_optional: is_question_opt,
                 is_rest: p.is_rest,
                 is_readonly: p.is_readonly,
             });
@@ -2847,18 +2937,12 @@ impl<'a, 'b> Resolver<'a, 'b> {
         let (type_params, member_tys) = match &self.symbols.get(sym_id).kind {
             SymbolKind::Struct {
                 type_params,
-                member_scope,
+                fields,
                 ..
             } => {
-                let bindings: Vec<SymbolId> = self
-                    .symbols
-                    .scope(*member_scope)
-                    .bindings()
-                    .values()
-                    .copied()
-                    .collect();
-                let mut tys = Vec::new();
-                for m_id in bindings {
+                let field_ids = fields.clone();
+                let mut tys = Vec::with_capacity(field_ids.len());
+                for m_id in field_ids {
                     let m_sym = self.symbols.get(m_id);
                     if let SymbolKind::Field {
                         is_static: false, ..
@@ -2876,15 +2960,22 @@ impl<'a, 'b> Resolver<'a, 'b> {
                 member_scope,
                 ..
             } => {
-                let bindings: Vec<SymbolId> = self
+                let mut variants: Vec<(u32, SymbolId)> = self
                     .symbols
                     .scope(*member_scope)
                     .bindings()
                     .values()
                     .copied()
+                    .filter_map(|v_id| match &self.symbols.get(v_id).kind {
+                        SymbolKind::EnumVariant { variant_index, .. } => {
+                            Some((*variant_index, v_id))
+                        }
+                        _ => None,
+                    })
                     .collect();
+                variants.sort_by_key(|(idx, _)| *idx);
                 let mut tys = Vec::new();
-                for v_id in bindings {
+                for (_, v_id) in variants {
                     if let SymbolKind::EnumVariant { payload_types, .. } =
                         &self.symbols.get(v_id).kind
                     {
@@ -3050,6 +3141,208 @@ impl<'a, 'b> Resolver<'a, 'b> {
         names.push(self.types.format_ty(cur_disp, self.symbols));
         names
     }
+
+    /// Validates that non-object-safe interfaces do not appear in dynamic declaration type positions.
+    fn check_dynamic_interface_object_safety(&mut self, program: &Program) {
+        for elem in &program.elements {
+            match elem {
+                SourceElement::Decl(d) => self.check_decl_object_safety(d),
+                SourceElement::Export(exp) => {
+                    if let ExportKind::Decl(d) = &exp.kind {
+                        self.check_decl_object_safety(d);
+                    }
+                }
+                SourceElement::Stmt(stmt) => match &stmt.kind {
+                    StmtKind::Decl(d) => self.check_decl_object_safety(d),
+                    StmtKind::Variable(vs) => self.check_var_stmt_object_safety(vs),
+                    StmtKind::Using(us) => {
+                        if let Some(ty) = &us.ty {
+                            self.check_ast_ty_object_safety(ty);
+                        }
+                    }
+                    _ => {}
+                },
+                SourceElement::Import(_) => {}
+            }
+        }
+    }
+
+    /// Checks dynamic type annotations inside a single top-level declaration for object safety.
+    fn check_decl_object_safety(&mut self, decl: &Decl) {
+        match &decl.kind {
+            DeclKind::Function(func) => {
+                self.check_params_object_safety(&func.params.params, func.params.rest.as_ref());
+                if let Some(rt) = &func.return_type {
+                    self.check_return_ty_object_safety(rt);
+                }
+            }
+            DeclKind::SingleExtern(se) => {
+                self.check_params_object_safety(&se.params.params, se.params.rest.as_ref());
+                if let Some(ty) = &se.return_type {
+                    self.check_ast_ty_object_safety(ty);
+                }
+            }
+            DeclKind::ExternBlock(eb) => {
+                for member in &eb.members {
+                    match member {
+                        ExternMember::Function(ef) => {
+                            self.check_params_object_safety(
+                                &ef.params.params,
+                                ef.params.rest.as_ref(),
+                            );
+                            if let Some(ty) = &ef.return_type {
+                                self.check_ast_ty_object_safety(ty);
+                            }
+                        }
+                        ExternMember::Variable(ev) => {
+                            self.check_ast_ty_object_safety(&ev.ty);
+                        }
+                    }
+                }
+            }
+            DeclKind::Struct(st) => {
+                for member in &st.members {
+                    match member {
+                        StructMember::Field(f) => {
+                            if let Some(ty) = &f.ty {
+                                self.check_ast_ty_object_safety(ty);
+                            }
+                        }
+                        StructMember::Constructor(c) => {
+                            self.check_params_object_safety(
+                                &c.params.params,
+                                c.params.rest.as_ref(),
+                            );
+                        }
+                        StructMember::Method(m) => {
+                            self.check_params_object_safety(
+                                &m.params.params,
+                                m.params.rest.as_ref(),
+                            );
+                            if let Some(rt) = &m.return_type {
+                                self.check_return_ty_object_safety(rt);
+                            }
+                        }
+                    }
+                }
+            }
+            DeclKind::Class(cls) => {
+                for member in &cls.members {
+                    match member {
+                        ClassMember::Field(f) => {
+                            if let Some(ty) = &f.ty {
+                                self.check_ast_ty_object_safety(ty);
+                            }
+                        }
+                        ClassMember::Constructor(c) => {
+                            self.check_params_object_safety(
+                                &c.params.params,
+                                c.params.rest.as_ref(),
+                            );
+                        }
+                        ClassMember::Method(m) => {
+                            self.check_params_object_safety(
+                                &m.params.params,
+                                m.params.rest.as_ref(),
+                            );
+                            if let Some(rt) = &m.return_type {
+                                self.check_return_ty_object_safety(rt);
+                            }
+                        }
+                        ClassMember::GetterSetter(gs) => {
+                            self.check_params_object_safety(
+                                &gs.params.params,
+                                gs.params.rest.as_ref(),
+                            );
+                            if let Some(ty) = &gs.return_type {
+                                self.check_ast_ty_object_safety(ty);
+                            }
+                        }
+                    }
+                }
+            }
+            DeclKind::Interface(iface) => {
+                for member in &iface.members {
+                    match member {
+                        InterfaceMember::Property(prop) => {
+                            self.check_ast_ty_object_safety(&prop.ty);
+                        }
+                        InterfaceMember::Method(m) => {
+                            self.check_params_object_safety(
+                                &m.params.params,
+                                m.params.rest.as_ref(),
+                            );
+                            self.check_return_ty_object_safety(&m.return_type);
+                        }
+                        InterfaceMember::Index(idx) => {
+                            self.check_ast_ty_object_safety(&idx.value_type);
+                        }
+                    }
+                }
+            }
+            DeclKind::Enum(en) => {
+                for variant in &en.variants {
+                    if let EnumVariant::Tuple { payload, .. } = variant {
+                        for field in payload {
+                            self.check_ast_ty_object_safety(&field.ty);
+                        }
+                    }
+                }
+            }
+            DeclKind::Variable(vs) => self.check_var_stmt_object_safety(vs),
+            DeclKind::Using(us) => {
+                if let Some(ty) = &us.ty {
+                    self.check_ast_ty_object_safety(ty);
+                }
+            }
+            DeclKind::TypeAlias(_) | DeclKind::Error => {}
+        }
+    }
+
+    /// Checks variable statement type annotations for dynamic interface object safety.
+    fn check_var_stmt_object_safety(&mut self, vs: &VariableStmt) {
+        for vd in &vs.declarations {
+            if let Some(ty) = &vd.ty {
+                self.check_ast_ty_object_safety(ty);
+            }
+        }
+    }
+
+    /// Checks parameter and rest-parameter type annotations for dynamic interface object safety.
+    fn check_params_object_safety(&mut self, params: &[Parameter], rest: Option<&RestParameter>) {
+        for p in params {
+            if let Some(ty) = &p.ty {
+                self.check_ast_ty_object_safety(ty);
+            }
+        }
+        if let Some(r) = rest {
+            if let Some(ty) = &r.ty {
+                self.check_ast_ty_object_safety(ty);
+            }
+        }
+    }
+
+    /// Checks a return type or type-predicate annotation for dynamic interface object safety.
+    fn check_return_ty_object_safety(&mut self, rt: &ReturnType) {
+        match rt {
+            ReturnType::Type(ty) => self.check_ast_ty_object_safety(ty),
+            ReturnType::Predicate(pred) => self.check_ast_ty_object_safety(&pred.ty),
+        }
+    }
+
+    /// Checks the resolved semantic type recorded for `ast_ty` against object safety rules.
+    fn check_ast_ty_object_safety(&mut self, ast_ty: &Type) {
+        if let Some(ty_id) = self.module.node_type(ast_ty.id) {
+            check_object_safe_type(
+                self.types,
+                self.symbols,
+                self.diagnostics,
+                self.file_id,
+                ty_id,
+                ast_ty.span,
+            );
+        }
+    }
 }
 
 /// Substitutes generic [`SymbolKind::TypeParam`] occurrences inside `ty_id` according to `subst`.
@@ -3058,14 +3351,25 @@ pub(crate) fn substitute_type(
     ty_id: TyId,
     subst: &HashMap<SymbolId, TyId>,
 ) -> TyId {
-    if ty_id.is_dummy() || subst.is_empty() {
+    substitute_type_with_self(types, ty_id, subst, None)
+}
+
+/// Substitutes [`SymbolKind::TypeParam`] entries and optional [`Ty::SelfType`] inside `ty_id`.
+pub(crate) fn substitute_type_with_self(
+    types: &mut TypeInterner,
+    ty_id: TyId,
+    subst: &HashMap<SymbolId, TyId>,
+    self_replacement: Option<TyId>,
+) -> TyId {
+    if ty_id.is_dummy() || (subst.is_empty() && self_replacement.is_none()) {
         return ty_id;
     }
     let ty = types.get(ty_id).clone();
     match ty {
         Ty::TypeParam { symbol, .. } => subst.get(&symbol).copied().unwrap_or(ty_id),
+        Ty::SelfType => self_replacement.unwrap_or(ty_id),
         Ty::Pointer { is_const, elem } => {
-            let new_elem = substitute_type(types, elem, subst);
+            let new_elem = substitute_type_with_self(types, elem, subst, self_replacement);
             if new_elem == elem {
                 ty_id
             } else {
@@ -3073,7 +3377,7 @@ pub(crate) fn substitute_type(
             }
         }
         Ty::Reference { is_const, elem } => {
-            let new_elem = substitute_type(types, elem, subst);
+            let new_elem = substitute_type_with_self(types, elem, subst, self_replacement);
             if new_elem == elem {
                 ty_id
             } else {
@@ -3081,7 +3385,7 @@ pub(crate) fn substitute_type(
             }
         }
         Ty::FixedArray { elem, len } => {
-            let new_elem = substitute_type(types, elem, subst);
+            let new_elem = substitute_type_with_self(types, elem, subst, self_replacement);
             if new_elem == elem {
                 ty_id
             } else {
@@ -3093,7 +3397,7 @@ pub(crate) fn substitute_type(
             let new_elems: Vec<TyId> = elems
                 .into_iter()
                 .map(|e| {
-                    let ne = substitute_type(types, e, subst);
+                    let ne = substitute_type_with_self(types, e, subst, self_replacement);
                     if ne != e {
                         changed = true;
                     }
@@ -3111,7 +3415,7 @@ pub(crate) fn substitute_type(
             let new_fields: Vec<AnonFieldTy> = fields
                 .into_iter()
                 .map(|mut f| {
-                    let nt = substitute_type(types, f.ty, subst);
+                    let nt = substitute_type_with_self(types, f.ty, subst, self_replacement);
                     if nt != f.ty {
                         changed = true;
                         f.ty = nt;
@@ -3122,7 +3426,7 @@ pub(crate) fn substitute_type(
             let new_methods: Vec<AnonMethodTy> = methods
                 .into_iter()
                 .map(|mut m| {
-                    let ns = substitute_type(types, m.sig, subst);
+                    let ns = substitute_type_with_self(types, m.sig, subst, self_replacement);
                     if ns != m.sig {
                         changed = true;
                         m.sig = ns;
@@ -3139,19 +3443,20 @@ pub(crate) fn substitute_type(
         Ty::Function(mut func) => {
             let mut changed = false;
             for p in &mut func.params {
-                let nt = substitute_type(types, p.ty, subst);
+                let nt = substitute_type_with_self(types, p.ty, subst, self_replacement);
                 if nt != p.ty {
                     changed = true;
                     p.ty = nt;
                 }
             }
-            let nret = substitute_type(types, func.ret, subst);
+            let nret = substitute_type_with_self(types, func.ret, subst, self_replacement);
             if nret != func.ret {
                 changed = true;
                 func.ret = nret;
             }
             if let Some(pred) = &mut func.type_predicate {
-                let ntarget = substitute_type(types, pred.target_ty, subst);
+                let ntarget =
+                    substitute_type_with_self(types, pred.target_ty, subst, self_replacement);
                 if ntarget != pred.target_ty {
                     changed = true;
                     pred.target_ty = ntarget;
@@ -3168,7 +3473,7 @@ pub(crate) fn substitute_type(
             let new_args: Vec<TyId> = type_args
                 .into_iter()
                 .map(|a| {
-                    let na = substitute_type(types, a, subst);
+                    let na = substitute_type_with_self(types, a, subst, self_replacement);
                     if na != a {
                         changed = true;
                     }
@@ -3181,7 +3486,7 @@ pub(crate) fn substitute_type(
                 ty_id
             }
         }
-        Ty::Primitive(_) | Ty::SelfType | Ty::IntLiteral(_) | Ty::TypeVar(_) | Ty::Error => ty_id,
+        Ty::Primitive(_) | Ty::IntLiteral(_) | Ty::TypeVar(_) | Ty::Error => ty_id,
     }
 }
 

@@ -16,5 +16,6 @@ mod model_test;
 mod prelude_test;
 mod resolve_test;
 mod sema_core_test;
+mod subtype_interface_test;
 mod symbol_test;
 mod types_test;

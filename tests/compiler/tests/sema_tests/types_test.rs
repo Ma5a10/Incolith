@@ -138,6 +138,7 @@ fn test_function_types_dedup_structurally() {
         params: vec![FnParamTy {
             ty: types.i32(),
             is_optional: true,
+            is_question_optional: false,
             is_rest: false,
             is_readonly: false,
         }],

@@ -160,7 +160,7 @@ C の API（例: `qsort` や OS イベントリスナー）に関数ポインタ
 * **キャプチャありクロージャの禁止**:
   - 状態（環境レコード）をキャプチャするクロージャは 16 バイトの Fat Pointer（コードポインタ + 環境ポインタ）となるため、C の関数ポインタ型に渡そうとすると **コンパイルエラー** となる。
 * **ユーザーデータ（Context / Baton）と ORC オブジェクト寿命管理 (`FFI.intoRaw` / `borrowRaw` / `fromRaw`)**:
-  - C 側が `void* user_data` を受け取るコールバック API に Kyanos の `class`（ORC 管理オブジェクト）を渡す場合、単なる `obj as rawptr` の直接キャストはスコープ脱出時の即時解放（Use-After-Free）を招くため **コンパイルエラー** とする。
+  - C 側が `void* user_data` を受け取るコールバック API に Kyanos の `class`（ORC 管理オブジェクト）を渡す場合、単なる `obj as rawptr` の直接キャストはスコープ脱出時の即時解放（Use-After-Free）を招くため **コンパイルエラー** とする。あわせて `Object` 経由の迂回（`Object as rawptr`）および生ポインタ（`*T` / `*const T` / `rawptr`）の `Object` ボックス化／アンボックス化も C# 方式で禁止する。
   - 代わりに、標準ライブラリ `kyanos:ffi`（`import { FFI } from "kyanos:ffi"`）の以下の 3 つの明示的ライフサイクル管理 API を使用する：
     1. **`FFI.intoRaw(obj: T): rawptr`**: ORC の参照カウントを `+1`（保持）して自動解放を抑止し、生ポインタ `rawptr` に変換して C 側へ所有権を預ける。
     2. **`FFI.borrowRaw<T>(ptr: rawptr): T` (`unsafe`)**: C のコールバック実行中などに、参照カウントを増減させずに `rawptr` から一時的にクラス参照 `T` を復元してアクセスする。

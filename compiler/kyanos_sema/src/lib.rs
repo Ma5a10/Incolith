@@ -192,6 +192,8 @@ impl SemanticAnalyzer {
             self.options,
         );
         // Phase 4+: Run Pass 4 (flow & safety checks).
+        self.diagnostics.sort_by_location();
+        self.diagnostics.dedup();
 
         SemaOutput {
             model: self.model,

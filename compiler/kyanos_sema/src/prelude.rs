@@ -309,6 +309,7 @@ impl PreludeSymbols {
             "length",
             types.i32(),
         );
+        let opt_i32_ty = types.intern_named(option, vec![types.i32()]);
         let string_substring = declare_builtin_method(
             symbols,
             types,
@@ -320,8 +321,9 @@ impl PreludeSymbols {
                 (
                     "end",
                     FnParamTy {
-                        ty: types.i32(),
+                        ty: opt_i32_ty,
                         is_optional: true,
+                        is_question_optional: true,
                         is_rest: false,
                         is_readonly: false,
                     },
@@ -396,8 +398,9 @@ impl PreludeSymbols {
                 (
                     "end",
                     FnParamTy {
-                        ty: types.i32(),
+                        ty: opt_i32_ty,
                         is_optional: true,
+                        is_question_optional: true,
                         is_rest: false,
                         is_readonly: false,
                     },
@@ -499,6 +502,7 @@ impl PreludeSymbols {
                 FnParamTy {
                     ty: object_array_ty,
                     is_optional: false,
+                    is_question_optional: false,
                     is_rest: true,
                     is_readonly: false,
                 },
@@ -660,7 +664,10 @@ impl PreludeSymbols {
         prim: PrimitiveTy,
         name: &str,
     ) -> Option<SymbolId> {
-        if matches!(prim, PrimitiveTy::Void | PrimitiveTy::Never) {
+        if matches!(
+            prim,
+            PrimitiveTy::Void | PrimitiveTy::Never | PrimitiveTy::Rawptr
+        ) {
             return None;
         }
         if prim == PrimitiveTy::String {
