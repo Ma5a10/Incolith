@@ -63,14 +63,13 @@ pub(crate) fn is_assignable_with_assumptions(
     }
 
     // C#-style separation: raw pointers (`*T`, `*const T`, `rawptr`) and second-class
-    // references (`&T`, `&const T`) do not box into `Object`.
+    // borrow types (`&T`, `&const T`, `Span<T>`, `ReadonlySpan<T>`) do not box into `Object`.
     if to == prelude.object_ty {
         return !matches!(
             types.get(from),
             Ty::Primitive(PrimitiveTy::Void | PrimitiveTy::Never | PrimitiveTy::Rawptr)
-                | Ty::Reference { .. }
                 | Ty::Pointer { .. }
-        );
+        ) && !prelude.is_second_class_borrow(types, from);
     }
 
     if let Ty::Named {
@@ -103,7 +102,10 @@ pub(crate) fn is_assignable_with_assumptions(
                 symbol: base_sym,
                 type_args: base_args,
             },
-        ) => is_class_subtype_ty(types, symbols, sub_sym, &sub_args, base_sym, &base_args),
+        ) => {
+            is_view_upcast(prelude, sub_sym, &sub_args, base_sym, &base_args)
+                || is_class_subtype_ty(types, symbols, sub_sym, &sub_args, base_sym, &base_args)
+        }
         (Ty::Function(fa), Ty::Function(fb)) => {
             is_function_subtype(types, symbols, prelude, &fa, &fb, assumptions)
         }
@@ -302,11 +304,11 @@ fn check_interface_conformance_inner(
     if matches!(
         types.get(src_ty),
         Ty::Primitive(PrimitiveTy::Void | PrimitiveTy::Rawptr)
-            | Ty::Reference { .. }
             | Ty::Pointer { .. }
             | Ty::IntLiteral(_)
             | Ty::TypeVar(_)
-    ) {
+    ) || prelude.is_second_class_borrow(types, src_ty)
+    {
         return if collect_errors {
             let src_str = types.format_ty(src_ty, symbols);
             let iface_ty = types.intern_named(iface_sym, iface_args.to_vec());
@@ -781,7 +783,12 @@ fn supports_index_signature(
     req_val_ty: TyId,
     assumptions: &mut HashSet<(TyId, TyId)>,
 ) -> bool {
-    if let Some(elem_ty) = prelude.as_array(types, src_ty) {
+    if let Some(elem_ty) = prelude
+        .as_array(types, src_ty)
+        .or_else(|| prelude.as_readonly_array(types, src_ty))
+        .or_else(|| prelude.as_span(types, src_ty))
+        .or_else(|| prelude.as_readonly_span(types, src_ty))
+    {
         return key_prim.is_integer()
             && is_assignable_with_assumptions(
                 types,
@@ -792,7 +799,10 @@ fn supports_index_signature(
                 assumptions,
             );
     }
-    if let Some((k_ty, v_ty)) = prelude.as_map(types, src_ty) {
+    if let Some((k_ty, v_ty)) = prelude
+        .as_map(types, src_ty)
+        .or_else(|| prelude.as_readonly_map(types, src_ty))
+    {
         if k_ty != types.primitive(key_prim) {
             return false;
         }
@@ -1261,14 +1271,14 @@ pub fn check_cast(
         return CastCheck::ForbiddenClassToRawptr;
     }
 
-    // Object boxing/unboxing (C#-style: excludes void, never, references, and raw pointers).
+    // Object boxing/unboxing (C#-style: excludes void, never, second-class borrows, and raw pointers).
     if to == prelude.object_ty {
         return if matches!(
             types.get(from),
             Ty::Primitive(PrimitiveTy::Void | PrimitiveTy::Never | PrimitiveTy::Rawptr)
-                | Ty::Reference { .. }
                 | Ty::Pointer { .. }
-        ) {
+        ) || prelude.is_second_class_borrow(types, from)
+        {
             CastCheck::Disallowed
         } else {
             CastCheck::Allowed
@@ -1278,23 +1288,22 @@ pub fn check_cast(
         return if matches!(
             types.get(to),
             Ty::Primitive(PrimitiveTy::Void | PrimitiveTy::Never | PrimitiveTy::Rawptr)
-                | Ty::Reference { .. }
                 | Ty::Pointer { .. }
-        ) {
+        ) || prelude.is_second_class_borrow(types, to)
+        {
             CastCheck::Disallowed
         } else {
             CastCheck::Allowed
         };
     }
 
-    // Dynamic interface casts (for object-safe interfaces; excludes void, never, references, raw pointers).
+    // Dynamic interface casts (for object-safe interfaces; excludes void, never, borrows, raw pointers).
     if is_interface_ty(symbols, types, to) {
         let disallowed_src = matches!(
             types.get(from),
             Ty::Primitive(PrimitiveTy::Void | PrimitiveTy::Never | PrimitiveTy::Rawptr)
-                | Ty::Reference { .. }
                 | Ty::Pointer { .. }
-        );
+        ) || prelude.is_second_class_borrow(types, from);
         if disallowed_src {
             return CastCheck::Disallowed;
         }
@@ -1309,9 +1318,8 @@ pub fn check_cast(
         let disallowed_dst = matches!(
             types.get(to),
             Ty::Primitive(PrimitiveTy::Void | PrimitiveTy::Never | PrimitiveTy::Rawptr)
-                | Ty::Reference { .. }
                 | Ty::Pointer { .. }
-        );
+        ) || prelude.is_second_class_borrow(types, to);
         return if disallowed_dst {
             CastCheck::Disallowed
         } else {
@@ -1360,9 +1368,18 @@ pub fn check_cast(
             Ty::Pointer { .. } | Ty::Primitive(PrimitiveTy::Rawptr),
             Ty::Primitive(PrimitiveTy::Usize | PrimitiveTy::Isize),
         ) => CastCheck::Allowed,
-        // Class hierarchy upcast/downcast
-        (Ty::Named { .. }, Ty::Named { .. })
-            if is_class_hierarchy_related(types, symbols, prelude, from, to) =>
+        // Class hierarchy upcast/downcast and invariant view upcasts (`T[] -> readonly T[]`, etc.)
+        (
+            Ty::Named {
+                symbol: sub_sym,
+                type_args: sub_args,
+            },
+            Ty::Named {
+                symbol: base_sym,
+                type_args: base_args,
+            },
+        ) if is_view_upcast(prelude, sub_sym, &sub_args, base_sym, &base_args)
+            || is_class_hierarchy_related(types, symbols, prelude, from, to) =>
         {
             CastCheck::Allowed
         }
@@ -1434,7 +1451,11 @@ fn lookup_instance_member_with_self(
                         }
                     }
                 }
-                lookup_object_fallback_member(symbols, prelude, name)
+                if prelude.is_second_class_borrow(types, unwrapped) {
+                    None
+                } else {
+                    lookup_object_fallback_member(symbols, prelude, name)
+                }
             }
             SymbolKind::Interface { .. } => {
                 let ifaces = collect_interface_ancestors(types, symbols, symbol, &type_args);
@@ -1510,14 +1531,20 @@ fn lookup_instance_member_with_self(
                     owner_type_args: vec![elem],
                 });
             }
-            if name == "slice" {
+            let array_method_sym = match name {
+                "slice" => Some(prelude.array_slice),
+                "asSpan" => Some(prelude.array_as_span),
+                "asReadonlySpan" => Some(prelude.array_as_readonly_span),
+                _ => None,
+            };
+            if let Some(method_sym) = array_method_sym {
                 let raw_ty = symbols
-                    .get(prelude.array_slice)
+                    .get(method_sym)
                     .ty
                     .unwrap_or_else(|| types.error());
                 let ty = substitute_owner_type_args(types, symbols, prelude.array, &[elem], raw_ty);
                 return Some(ResolvedMember {
-                    symbol: prelude.array_slice,
+                    symbol: method_sym,
                     ty,
                     owner: prelude.array,
                     is_static: false,
@@ -1647,6 +1674,20 @@ pub fn is_value_type(types: &TypeInterner, symbols: &SymbolTable, ty: TyId) -> b
         | Ty::TypeVar(_)
         | Ty::Error => false,
     }
+}
+
+/// Returns `true` if `(sub_sym, sub_args)` is an invariant mutable-to-readonly view upcast.
+fn is_view_upcast(
+    prelude: &PreludeSymbols,
+    sub_sym: SymbolId,
+    sub_args: &[TyId],
+    base_sym: SymbolId,
+    base_args: &[TyId],
+) -> bool {
+    let matches_pair = (sub_sym == prelude.array && base_sym == prelude.readonly_array)
+        || (sub_sym == prelude.map && base_sym == prelude.readonly_map)
+        || (sub_sym == prelude.span && base_sym == prelude.readonly_span);
+    matches_pair && sub_args == base_args
 }
 
 /// Checks whether `(sub_sym, sub_args)` is a nominal subtype of `(base_sym, base_args)`.

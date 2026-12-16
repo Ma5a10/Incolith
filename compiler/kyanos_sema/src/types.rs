@@ -807,6 +807,9 @@ impl TypeInterner {
                 if sym.is_builtin && sym.name == "Array" && type_args.len() == 1 {
                     return format!("{}[]", self.format_ty_atom(type_args[0], symbols));
                 }
+                if sym.is_builtin && sym.name == "ReadonlyArray" && type_args.len() == 1 {
+                    return format!("readonly {}[]", self.format_ty_atom(type_args[0], symbols));
+                }
                 if type_args.is_empty() {
                     sym.name.clone()
                 } else {
@@ -825,13 +828,20 @@ impl TypeInterner {
         }
     }
 
-    /// Formats a type as an atomic postfix base (wrapping complex types like functions in `(...)`).
+    /// Formats a type as an atomic postfix base (wrapping complex prefix/function types in `(...)`).
     fn format_ty_atom(&self, id: TyId, symbols: &SymbolTable) -> String {
         if id.is_dummy() {
             return "<unknown>".to_string();
         }
         match self.get(id) {
             Ty::Function(_) | Ty::Pointer { .. } | Ty::Reference { .. } => {
+                format!("({})", self.format_ty(id, symbols))
+            }
+            Ty::Named { symbol, type_args }
+                if symbols.get(*symbol).is_builtin
+                    && symbols.get(*symbol).name == "ReadonlyArray"
+                    && type_args.len() == 1 =>
+            {
                 format!("({})", self.format_ty(id, symbols))
             }
             _ => self.format_ty(id, symbols),

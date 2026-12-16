@@ -2157,6 +2157,33 @@ impl<'a, 'b> Resolver<'a, 'b> {
                 self.module.set_resolution(ast_ty.id, Resolution::Type(id));
                 id
             }
+            TypeKind::Readonly(inner) => {
+                let id = match &inner.kind {
+                    TypeKind::DynamicArray(elem) => {
+                        let elem_ty = self.resolve_type(elem, scope, owner_ctx);
+                        let ro_id = self.prelude.readonly_array_ty(self.types, elem_ty);
+                        self.module.set_node_type(inner.id, ro_id);
+                        self.module.set_resolution(inner.id, Resolution::Type(ro_id));
+                        ro_id
+                    }
+                    _ => {
+                        let _ = self.resolve_type(inner, scope, owner_ctx);
+                        self.diagnostics.push(
+                            diagnostic::invalid_declaration(
+                                self.file_id,
+                                ast_ty.span,
+                                "`readonly` type modifier can only be applied to dynamic array types `readonly T[]`",
+                            )
+                            .with_hint(
+                                "Use `const` or `&const T` for immutable values, or `(readonly T[])?` for an optional readonly array.",
+                            ),
+                        );
+                        self.types.error()
+                    }
+                };
+                self.module.set_resolution(ast_ty.id, Resolution::Type(id));
+                id
+            }
             TypeKind::FixedArray { elem, size } => {
                 let elem_ty = self.resolve_type(elem, scope, owner_ctx);
                 let resolved_len = match size {

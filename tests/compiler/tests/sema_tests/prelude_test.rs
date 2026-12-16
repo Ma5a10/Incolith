@@ -35,6 +35,32 @@ fn test_prelude_registers_core_types_and_members() {
 
     assert_eq!(symbols.lookup(scope, "Array"), Some(prelude.array));
     assert_eq!(
+        symbols.lookup(scope, "ReadonlyArray"),
+        Some(prelude.readonly_array)
+    );
+    assert_eq!(symbols.lookup(scope, "Span"), Some(prelude.span));
+    assert_eq!(
+        symbols.lookup(scope, "ReadonlySpan"),
+        Some(prelude.readonly_span)
+    );
+    assert_eq!(symbols.lookup(scope, "Map"), Some(prelude.map));
+    assert_eq!(
+        symbols.lookup(scope, "ReadonlyMap"),
+        Some(prelude.readonly_map)
+    );
+    assert_eq!(
+        symbols.lookup_member(prelude.array, "asSpan"),
+        Some(prelude.array_as_span)
+    );
+    assert_eq!(
+        symbols.lookup_member(prelude.array, "asReadonlySpan"),
+        Some(prelude.array_as_readonly_span)
+    );
+    assert_eq!(
+        symbols.lookup_member(prelude.array, "swap"),
+        Some(prelude.array_swap)
+    );
+    assert_eq!(
         symbols.get(prelude.array_length).ty,
         Some(types.i32()),
         "Array<T>.length must be int (i32)"
@@ -73,8 +99,35 @@ fn test_sugar_helpers_and_primitive_member_lookup() {
     let arr_str = prelude.array_ty(&mut types, str_ty);
     assert_eq!(prelude.as_array(&types, arr_str), Some(str_ty));
 
+    let ro_arr_str = prelude.readonly_array_ty(&mut types, str_ty);
+    assert_eq!(prelude.as_readonly_array(&types, ro_arr_str), Some(str_ty));
+
+    let span_i32 = prelude.span_ty(&mut types, i32_ty);
+    assert_eq!(prelude.as_span(&types, span_i32), Some(i32_ty));
+
+    let ro_span_i32 = prelude.readonly_span_ty(&mut types, i32_ty);
+    assert_eq!(prelude.as_readonly_span(&types, ro_span_i32), Some(i32_ty));
+
     let map_si = prelude.map_ty(&mut types, str_ty, i32_ty);
     assert_eq!(prelude.as_map(&types, map_si), Some((str_ty, i32_ty)));
+
+    let ro_map_si = prelude.readonly_map_ty(&mut types, str_ty, i32_ty);
+    assert_eq!(
+        prelude.as_readonly_map(&types, ro_map_si),
+        Some((str_ty, i32_ty))
+    );
+
+    let ref_i32 = types.intern_reference(i32_ty, false);
+    assert!(prelude.is_second_class_borrow(&types, ref_i32));
+    assert!(prelude.is_second_class_borrow(&types, span_i32));
+    assert!(prelude.is_second_class_borrow(&types, ro_span_i32));
+    assert!(!prelude.is_second_class_borrow(&types, arr_str));
+    assert!(!prelude.is_second_class_borrow(&types, ro_arr_str));
+
+    let tuple_with_span = types.intern_tuple(vec![i32_ty, span_i32]);
+    assert!(prelude.contains_second_class_borrow(&types, tuple_with_span));
+    let tuple_plain = types.intern_tuple(vec![i32_ty, str_ty]);
+    assert!(!prelude.contains_second_class_borrow(&types, tuple_plain));
 
     assert_eq!(
         prelude.lookup_primitive_member(&symbols, PrimitiveTy::String, "length"),

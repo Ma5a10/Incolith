@@ -3363,3 +3363,78 @@ fn test_switch_expr_when_guard_arrow_disambiguation() {
         ));
     }
 }
+
+/// Verifies `readonly T[]` prefix precedence and disambiguation inside function type parameters.
+#[test]
+fn test_readonly_array_type_and_function_param_disambiguation() {
+    let parse_ty = |src: &str| -> Type {
+        let mut parser = Parser::new(src);
+        let ty = parser.parse_type().expect("type should parse");
+        assert!(
+            parser.errors().is_empty(),
+            "unexpected errors for `{src}`: {:?}",
+            parser.errors()
+        );
+        assert!(parser.is_eof(), "expected EOF after `{src}`");
+        ty
+    };
+
+    // `readonly int[]` -> Readonly(DynamicArray(Predefined(Int)))
+    let t1 = parse_ty("readonly int[]");
+    assert!(matches!(
+        t1.kind,
+        TypeKind::Readonly(ref inner)
+            if matches!(inner.kind, TypeKind::DynamicArray(ref elem) if elem.kind == TypeKind::Predefined(PredefinedType::Int))
+    ));
+
+    // `readonly int?[]` -> Readonly(DynamicArray(Optional(Int)))
+    let t2 = parse_ty("readonly int?[]");
+    assert!(matches!(
+        t2.kind,
+        TypeKind::Readonly(ref inner)
+            if matches!(inner.kind, TypeKind::DynamicArray(ref elem) if matches!(elem.kind, TypeKind::Optional(_)))
+    ));
+
+    // `(readonly int[])?` -> Optional(Parenthesized(Readonly(DynamicArray(Int))))
+    let t3 = parse_ty("(readonly int[])?");
+    assert!(matches!(
+        t3.kind,
+        TypeKind::Optional(ref inner)
+            if matches!(inner.kind, TypeKind::Parenthesized(ref p) if matches!(p.kind, TypeKind::Readonly(_)))
+    ));
+
+    // `(readonly int[]) => void` and `(readonly Point[]) => void`: `readonly` is part of the unnamed type.
+    for src in ["(readonly int[]) => void", "(readonly Point[]) => void"] {
+        let ty = parse_ty(src);
+        let TypeKind::Function(fn_ty) = ty.kind else {
+            panic!("expected Function type for `{src}`");
+        };
+        assert_eq!(fn_ty.params.len(), 1);
+        assert!(fn_ty.params[0].name.is_none());
+        assert!(!fn_ty.params[0].is_readonly);
+        assert!(matches!(fn_ty.params[0].ty.kind, TypeKind::Readonly(_)));
+    }
+
+    // `(readonly x: int) => void` and `(readonly x: readonly int[]) => void`: `readonly` is a param modifier.
+    let named_ro = parse_ty("(readonly x: int) => void");
+    let TypeKind::Function(named_fn) = named_ro.kind else {
+        panic!("expected Function type");
+    };
+    assert_eq!(named_fn.params[0].name.as_ref().unwrap().as_str(), "x");
+    assert!(named_fn.params[0].is_readonly);
+    assert_eq!(
+        named_fn.params[0].ty.kind,
+        TypeKind::Predefined(PredefinedType::Int)
+    );
+
+    let combined_ro = parse_ty("(readonly x: readonly int[]) => void");
+    let TypeKind::Function(combined_fn) = combined_ro.kind else {
+        panic!("expected Function type");
+    };
+    assert_eq!(combined_fn.params[0].name.as_ref().unwrap().as_str(), "x");
+    assert!(combined_fn.params[0].is_readonly);
+    assert!(matches!(
+        combined_fn.params[0].ty.kind,
+        TypeKind::Readonly(_)
+    ));
+}

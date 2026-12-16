@@ -138,7 +138,7 @@ flowchart BT
   - すべての型で共通の標準メソッド（`.toString()`, `.equals()`, `.getHashCode()` など）が利用可能。
 * **プリミティブ型・構造体の概念的継承と最適化**:
   - プリミティブ型や `struct` も概念上は `Object` の派生として扱われ、`42.toString()` のような直感的な記述が可能。
-  - **生ポインタの分離 (C# 方式)**: 低レベル生ポインタ（`*T`, `*const T`, `rawptr`）は `Object` 階層から分離し、`Object` への代入・自動ボックス化・`as` 変換および `Object` メソッドフォールバックの対象外とする（ORC 管理クラスの生ポインタ化には `FFI.intoRaw` を使用）。
+  - **生ポインタおよび借用ビューの分離 (C# 方式)**: 低レベル生ポインタ（`*T`, `*const T`, `rawptr`）および Second-class 借用型（`&T`, `&const T`, `Span<T>`, `ReadonlySpan<T>`）は `Object` 階層から分離し、`Object` への代入・自動ボックス化・`as` 変換（`Object` や動的 `interface` との間のキャスト）および `Object` メソッドフォールバックの対象外とする（ORC 管理クラスの生ポインタ化には `FFI.intoRaw` を使用）。
   - **実行時オーバーヘッドの排除 (Zero-cost Primitive Optimization)**:
     1. **非ボックス化 (Unboxed by default)**: 通常の計算・変数保持・引数渡しでは、ヒープ割り当てを行わず LLVM のネイティブスカラー（`i32`, `double` 等）としてレジスタ/スタック上で直接処理。
     2. **静的呼び出し解決 (Devirtualization)**: プリミティブに対する `.toString()` 等の呼び出しは、仮想関数テーブル (vtable) を経由せず、コンパイル時に専用の関数（例: `Int32_toString(val)`) へ直接解決・インライン化される。
@@ -164,8 +164,15 @@ flowchart BT
 - **参照**: `&T` (可変参照), `&const T` (不変参照)
   - **`mut` キーワードの排除と `const` による統一**: ポインタ・参照ともに `mut` キーワードは設けず、`const` の有無（可変: `*T` / `&T`、不変: `*const T` / `&const T`）で一貫して表現する。
   - **用途**: 主に値型（`struct`, `T[N]`）を関数引数として渡す際のコピー回避（ゼロコスト参照渡し）および呼び出し元変数のインプレース更新に使用。
-  - **呼び出し側構文（`&val` への統一）**: 参照渡し・アドレス取得の式は常に `&val` と記述する。`val` が `let`（可変変数）であれば `&T` / `*T` と `&const T` / `*const T` の両方に渡すことができ、`const`（不変変数）であれば不変の `&const T` / `*const T` にのみ渡せる（可変の `&T` / `*T` へ渡すとコンパイルエラー）。
-  - **Second-class reference 規則**: スタックの安全性を保証するため、参照は関数引数およびローカルスコープに限定（関数の戻り値やクラス/構造体フィールドへの保持は禁止）。
+  - **呼び出し側構文（`&val` への統一）と厳格なアドレス可能 LValue 規則**:
+    - 参照渡し・アドレス取得の式は常に `&expr` と記述する。`expr` が `let`（可変）であれば `&T` / `*T` と `&const T` / `*const T` の両方に渡すことができ、`const`（不変）や読み取り専用ビューであれば不変の `&const T` / `*const T` にのみ渡せる（可変の `&T` / `*T` へ渡すとコンパイルエラー）。
+    - **`&expr` で許可される LValue 対象**: アドレス可能なメモリ実体を持つ式（変数・仮引数・外部変数、実体フィールド、`T[]` / `readonly T[]` / `T[N]` / `Span<T>` / `ReadonlySpan<T>` / `*T` の連続要素添字 `arr[i]`、および `*ptr` の参照外し）に限定する。メモリ実体を指さない `get` / `set` アクセサプロパティ（`&obj.prop`）、ハッシュマップ検索（`&map[k]`）、`string` の文字添字（`&str[i]`）、および右辺値（リテラル・一時式）への `&` 適用はコンパイルエラーとする。
+    - **要素型の不変性（Invariant）**: `&Derived` を `&Base` に渡すような型違いの参照束縛は禁止し、`&T` / `&const T`（および `*T` / `*const T`）の参照先要素型 `T` は不変一致とする（`&T` から `&const T` への縮退のみ可）。
+  - **Second-class borrow 規則 (`&T`, `&const T`, `Span<T>`, `ReadonlySpan<T>`)**:
+    - スタックと借用の安全性を保証するため、参照（`&T`, `&const T`）およびゼロコピー配列ビュー（`Span<T>`, `ReadonlySpan<T>`）はいずれも関数引数およびローカル変数スコープに限定する（ユーザー定義関数の戻り値、`struct` / `class` フィールド、`enum` ペイロード、および一般ジェネリック型の型引数への保持は禁止）。なお、配列・ビューの組み込みメソッド（`.asSpan()`, `.asReadonlySpan()`, `.sliceView()`）の戻り値のみレシーバ寿命に束縛された投影として許可する。
+  - **局所排他制御（Swift 方式の静的エイリアシング規則）**:
+    - 同一の関数呼び出し内において、同じルート変数に対する重複した借用実引数のうち少なくとも 1 つが可変借用（`&T` または `Span<T>`）である場合（例: `step(&pos, &pos)`, `mix(&arr[i], &arr[j])`, `proc(arr.asSpan(), arr.asReadonlySpan())`）はコンパイルエラーとする。ただし `struct` の互いに直交する別フィールドへの借用（例: `step(&s.x, &s.y)`）は独立領域として許可する。
+    - ローカルスコープで `&T` や `Span<T>` 等の借用が生存している期間（宣言から最終使用まで）は、元のルート変数の競合する書き換えや、背後にある `T[]` のメモリ再確保を伴う変更操作（`.push()`, `.pop()` 等）をコンパイルエラーとして禁止する。同一配列内の 2 要素交換や安全分割には `.swap(i, j)`（や将来の分割ビュー）を使用する。
 - **空値**: `void`, `never`
 
 ### 3.4 列挙型・直和型とエラーハンドリング (Enums, Sum Types & Error Handling)
@@ -198,7 +205,7 @@ flowchart BT
 * **TS ライクな型パラメータ構文**: `class Stack<T>`, `struct Pair<T, U>`, `function map<T, U>(...)`。
 * **型制約 (`extends`)**: `T extends Comparable` や `<T extends HasPosition>` のように、`interface` や基底型による制約を指定。
 * **型引数の不変性 (Invariant) とジェネリック `enum` 推論**:
-  - 名目ジェネリック型（`Array<T>`, `Map<K, V>`, `Box<T>` 等）の型パラメータはミュータブルコンテナの型安全性を保つため不変（Invariant）とする。
+  - すべての名目ジェネリックコンテナ／ビュー型（`Array<T>`, `ReadonlyArray<T>` (`readonly T[]`), `Map<K, V>`, `ReadonlyMap<K, V>`, `Span<T>`, `ReadonlySpan<T>`, `Box<T>` 等）の型パラメータは、ミュータブルコンテナの型安全性および非ボックス化値型（`int`, `struct` 等）の連続メモリレイアウト整合性を保つため、**読み取り専用ビューを含めすべて不変（Invariant）** とする（例: `Dog[]` から `readonly Animal[]` への共変代入は禁止）。
   - 関数・メソッド・`struct` リテラル・`new Class` に加え、ジェネリック `enum` バリアント（`Some`/`None`/`Ok`/`Err` およびユーザー定義ジェネリック `enum`）も引数および文脈型から型引数を自動推論する。
 * **ジェネリック型エイリアスと透過展開 (`type`)**:
   - `type Pair<T> = [T, T]` のようなジェネリック型エイリアスも定義可能。型エイリアスは元の型に対する**透過的な別名**として展開されるため、型エイリアス自身を経由する自己循環・相互循環（`type Tree = Tree[]` のような間接参照を介した再帰を含む）はコンパイルエラーとする。再帰的な型定義には名目型（`class` / `struct` / `interface` / `enum`）を使用する。
@@ -206,22 +213,29 @@ flowchart BT
   - C++ のテンプレートや Rust のジェネリクスと同様、コンパイル時に具象型（`Stack<int>`, `Stack<string>` 等）ごとに専用の機械語コードを個別生成。
   - **ゼロコスト抽象化**: ボクシング/アンボクシングや実行時型情報チェックのオーバーヘッドが無く、手書きで最適化したコードと同等の最高速動作を実現。
 
-### 3.6 配列とスライスのメモリモデル (Arrays & Slices)
+### 3.6 配列・読み取り専用ビュー・スライスのメモリモデル (Arrays, Readonly Views & Spans)
 
 * **可変長動的配列 (`T[]` または `Array<T>`)**:
   - 型を明示しないリテラル `let arr = [1, 2, 3, 4, 5];` は、可変長配列（デフォルトは `double[]`、後続で整数配列として使われる場合は逆推論により `int[]`）として推論。
   - **メモリモデル**: 参照型・ヒープ確保（Nim風 ORC管理）。要素数 `length` と容量 `capacity` を動的に管理。
-  - `.push(elem)`, `.pop()`, `.length`（`int` 型）などの動的リサイズ操作をサポート。
+  - `.push(elem)`, `.pop()`, `.swap(i, j)`, `.asSpan()`, `.asReadonlySpan()`, `.length`（`int` 型）などの操作をサポート。
+* **読み取り専用配列ビュー (`readonly T[]` または `ReadonlyArray<T>`)**:
+  - TypeScript 準拠の不変ビュー型。実行時のヒープ表現は `Array<T>` と同一であり、**`T[]` から `readonly T[]` への暗黙アップキャスト**をゼロコストで許可する（逆変換は不可）。型パラメータは `Array<T>` と同様に不変（Invariant）。
+  - **操作制限**: 要素への代入（`arr[i] = v`）、`.push()`、`.pop()`、`.swap()`、可変 `&arr[i]` 取得、および `.asSpan()` の呼び出しはコンパイルエラーとする。`.length`、要素読み取り、`for..of`、`.slice()`、`.asReadonlySpan()`、および `&const arr[i]` の取得を許可する。
+  - **型構文の優先順位**: 型位置の `readonly` は `*` / `&` と同じ前置型演算子（`prefixType`）として解釈し、動的配列型 `readonly T[]` のみを対象とする（プリミティブや値型への `readonly int`、`readonly int[5]`、あるいは修飾子なしの `readonly int[]?` などはコンパイルエラー）。そのため `readonly int?[]` は `ReadonlyArray<Option<int>>` となり、オプショナルな読み取り専用配列は `(readonly int[])?` または `ReadonlyArray<int>?` と記述する。
 * **固定長配列 (`T[N]`)**:
   - 型注釈で要素数を明示した `let arr: int[5] = [1, 2, 3, 4, 5];` は固定長配列として扱われる。
   - **メモリモデル**: スタック上の**値型（ヒープ確保ゼロ）**。構造体（`struct`）メンバに含めた場合もインライン展開され、C言語の配列と1:1のバイナリ互換性を持つ。
   - サイズ `N` はコンパイル時定数整数で **`N >= 1`** が必須（`T[0]` や負サイズ・非定数式はコンパイルエラー）。リサイズ不可。
-  - **引数受け渡し規則 (値コピー & 参照渡し)**: 関数引数に `arr: T[N]` をそのまま指定した場合は、C言語のようなポインタ退化（Array-to-Pointer Decay）は起こらず、`struct` と同様に**配列全体が値コピー（By-value Copy）**される。コピーのオーバーヘッドを避ける場合や呼び出し元配列を直接更新したい場合は、[3.3] で定義した参照（不変参照 `&const T[N]` または可変参照 `&T[N]`）を明示的に使用する。
-* **スライス (`.slice()` メソッド)**:
-  - **JavaScript 同様のシャローコピー**: 配列（`T[]`）や固定長配列（`T[N]`）に対する `.slice(start, end)` は、切り出した要素を持つ新しい動的配列（`T[]`、ヒープ/ORC管理）を生成して返却。
+  - **引数受け渡し規則 (値コピー & 参照渡し)**: 関数引数に `arr: T[N]` をそのまま指定した場合は、C言語のようなポインタ退化（Array-to-Pointer Decay）は起こらず、`struct` と同様に**配列全体が値コピー（By-value Copy）**される。コピーのオーバーヘッドを避ける場合や呼び出し元配列を直接更新したい場合は、[3.3] で定義した参照（不変参照 `&const T[N]` または可変参照 `&T[N]`）または `.asSpan()` / `.asReadonlySpan()` を明示的に使用する。なお、`const` 宣言された `T[N]`（および `&const T[N]` / `readonly` フィールド経由）に対する `.asSpan()` はコンパイルエラー（`.asReadonlySpan()` のみ可）。
+* **所有スライス (`.slice()` メソッド — コピー生成)**:
+  - **JavaScript 同様のシャローコピー**: 配列（`T[]`, `readonly T[]`）、固定長配列（`T[N]`）、およびビュー（`Span<T>`, `ReadonlySpan<T>`）に対する `.slice(start, end?)` は、切り出した要素を持つ新しい動的配列（`T[]`、ヒープ/ORC管理）を生成して返却。
   - **安全性と直感性**: ライフタイムやダングリングポインタ（Use-After-Free）の懸念が原理的に存在せず、関数から自由に `return` 可能。文字列の `string.substring()` とも一貫した仕様（新しいコピーを生成）。
-  - **高性能・ゼロコスト処理向けアプローチ**:
-    - ゲームループやパケット解析など、ヒープ割り当てを一切行わない極限のパフォーマンスが求められる場合は、JS/TS の `TypedArray` / `ArrayBuffer` 的なアプローチ（例: `ByteBuffer` や生ポインタ `*const T` + 長さ）を用いてゼロコピー処理を行う。
+* **ゼロコピー連続メモリビュー (`Span<T>` / `ReadonlySpan<T>` — Second-class 借用)**:
+  - ヒープ割り当てを一切行わずに配列や固定長配列の連続領域（または部分区間）を安全に走査・更新するための組み込み **Second-class 値型**（内部表現は `[先頭ポインタ + 要素数 length]` の 2 ワード、境界チェック付き、`Object` 階層外）。
+  - **明示的生成**: `T[]` / `T[N]`（可変時）からは `.asSpan()`（`Span<T>`）または `.asReadonlySpan()`（`ReadonlySpan<T>`）を、`readonly T[]` / `const T[N]` からは `.asReadonlySpan()` を明示的に呼び出して生成する。`Span<T>` から `ReadonlySpan<T>` への暗黙縮退は許可する。
+  - **部分ビューと操作**: `.sliceView(start, end?)` によりゼロコピーのまま部分範囲の `Span<T>` / `ReadonlySpan<T>` を切り出せる。`Span<T>` は要素の読み書き・`&span[i]`・`.swap(i, j)` を許可し、`ReadonlySpan<T>` は読み取りと `&const span[i]` のみを許可する。
+  - さらなる低レベル制御（手動アロケータや C バッファのゼロコピー参照）が必要な場合は、`unsafe` ブロックと生ポインタ `*T` / `*const T` + 長さを使用する。
 
 ### 3.7 オブジェクトリテラルとディクショナリ型 (Object Literals & Dictionaries)
 
@@ -246,9 +260,12 @@ TypeScript ライクなオブジェクト記法を、キーの記述形式によ
      - キーの参照結果（`map.key` / `map[key]`）は、未存在の可能性を表現する **`V?`（`Option<V>`）** を返す。
      - 存在しない場合は `None`（`null`）となり、Null合体演算子（`map.host ?? "localhost"`）やオプショナルチェーン（`map.host?.toUpperCase()`）、非Nullアサーション（`map.host!`）を用いて安全かつ簡潔に処理可能。
    - **プロパティの削除**: `delete map.key`（`Map<string, V>` 専用）または `delete map[key]`（および `.delete(key)` メソッド）による削除をサポート。
+   - **読み取り専用ディクショナリビュー (`ReadonlyMap<K, V>`)**:
+     - `Map<K, V>` と同一のランタイム表現を持ち、**`Map<K, V>` から `ReadonlyMap<K, V>` への暗黙アップキャスト**をゼロコストで許可する（型パラメータ `K`, `V` は不変）。
+     - 要素の追加・更新、`delete` 演算子、`.clear()`、`.delete()` はコンパイルエラーとし、`.size`、キー参照（`V?`、`ReadonlyMap<string, V>` のドット記法含む）、`.keys()`、`for..of`、`for..in` のみを許可する。
 3. **コレクション反復 (`for..of` / `for..in`)**:
-   - `for (let x of target)` は `T[]` / `T[N]`（要素型 `T`）、`string`（`char`）、`Map<K, V>`（`[K, V]` タプル）に対応する。
-   - `for (let k in target)` は `Map<K, V>` 専用（キー型 `K`）とし、配列や文字列への `for..in` はコンパイルエラーとする。
+   - `for (let x of target)` は `T[]` / `readonly T[]` / `T[N]` / `Span<T>` / `ReadonlySpan<T>`（要素型 `T`）、`string`（`char`）、`Map<K, V>` / `ReadonlyMap<K, V>`（`[K, V]` タプル）に対応する。
+   - `for (let k in target)` は `Map<K, V>` / `ReadonlyMap<K, V>` 専用（キー型 `K`）とし、配列や文字列への `for..in` はコンパイルエラーとする。
 
 ---
 
@@ -323,8 +340,8 @@ TypeScript ライクなオブジェクト記法を、キーの記述形式によ
   - バッククォート `` `...` `` 内の `${expr}` は、コンパイル時に自動的に `expr.toString()` を呼び出す最適化された文字列結合コードへ脱糖（Desugar）される。
 * **`const` と不変性の深さ (Value vs Reference)**:
   - **値型 (`struct`, 匿名構造体, `T[N]`)**: `const` 宣言時はスタック上のメモリ領域全体が不変となり、**フィールドや要素の書き換えもコンパイルエラー（完全不変 / Deep const）**。変更したい場合は `let` で宣言。
-  - **参照型 (`class`, `T[]`, ディクショナリ)**: `const` は **変数が指す参照の再代入を禁止（TypeScript準拠 / Shallow const）**。参照先のオブジェクト内部のプロパティ変更は許可される。
-  - **`readonly` 修飾子**: クラス内部のプロパティを不変にしたい場合は、TypeScript と同様にフィールド宣言に `readonly` を付与。
+  - **参照型 (`class`, `T[]`, ディクショナリ)**: `const` は **変数が指す参照の再代入を禁止（TypeScript準拠 / Shallow const）**。参照先のオブジェクト内部のプロパティ変更は許可される。参照先コレクションの内容変更まで型レベルで禁止したい場合は、`readonly T[]`、`ReadonlyMap<K, V>`、`ReadonlySpan<T>` を使用する。
+  - **`readonly` 修飾子**: クラス内部のプロパティを不変にしたい場合は、TypeScript と同様にフィールド宣言に `readonly` を付与。また型位置では `readonly T[]` として動的配列の読み取り専用ビューを表現する。
 * **厳密なブロックスコープ**: 関数スコープや変数の巻き上げ（Hoisting）は存在せず、すべての中括弧 `{}` によるブロックスコープに従う。
   - スコープを抜けたタイミングで、スタック上の値（`struct`）のデストラクタ呼び出しや、参照型（`class`）のORC参照カウント減少が決定論的に実行される。
 

@@ -49,6 +49,29 @@ pub struct PreludeSymbols {
     pub array_push: SymbolId,
     pub array_pop: SymbolId,
     pub array_slice: SymbolId,
+    pub array_swap: SymbolId,
+    pub array_as_span: SymbolId,
+    pub array_as_readonly_span: SymbolId,
+
+    pub readonly_array: SymbolId,
+    pub readonly_array_t: SymbolId,
+    pub readonly_array_length: SymbolId,
+    pub readonly_array_slice: SymbolId,
+    pub readonly_array_as_readonly_span: SymbolId,
+
+    pub span: SymbolId,
+    pub span_t: SymbolId,
+    pub span_length: SymbolId,
+    pub span_slice: SymbolId,
+    pub span_slice_view: SymbolId,
+    pub span_as_readonly_span: SymbolId,
+    pub span_swap: SymbolId,
+
+    pub readonly_span: SymbolId,
+    pub readonly_span_t: SymbolId,
+    pub readonly_span_length: SymbolId,
+    pub readonly_span_slice: SymbolId,
+    pub readonly_span_slice_view: SymbolId,
 
     pub map: SymbolId,
     pub map_k: SymbolId,
@@ -57,6 +80,12 @@ pub struct PreludeSymbols {
     pub map_keys: SymbolId,
     pub map_clear: SymbolId,
     pub map_delete: SymbolId,
+
+    pub readonly_map: SymbolId,
+    pub readonly_map_k: SymbolId,
+    pub readonly_map_v: SymbolId,
+    pub readonly_map_size: SymbolId,
+    pub readonly_map_keys: SymbolId,
 
     pub console: SymbolId,
     pub console_type: SymbolId,
@@ -333,8 +362,59 @@ impl PreludeSymbols {
         );
 
         // ---------------------------------------------------------------------
-        // 5. Array<T> (length: int, push, pop, slice)
+        // 5. Span<T>, ReadonlySpan<T>, Array<T>, and ReadonlyArray<T>
         // ---------------------------------------------------------------------
+        let span_member_scope =
+            symbols.create_scope(ScopeKind::Type(SymbolId::DUMMY), Some(prelude_scope));
+        let span = symbols
+            .declare(
+                prelude_scope,
+                builtin_symbol(
+                    "Span",
+                    SymbolKind::Struct {
+                        type_params: Vec::new(),
+                        member_scope: span_member_scope,
+                        implements: Vec::new(),
+                        constructor: None,
+                        fields: Vec::new(),
+                    },
+                ),
+            )
+            .expect("Prelude `Span` must not collide");
+        symbols.scope_mut(span_member_scope).kind = ScopeKind::Type(span);
+        let (span_t, span_t_ty) = declare_builtin_type_param(symbols, types, span, "T", 0);
+        let span_self_ty = types.intern_named(span, vec![span_t_ty]);
+        symbols.get_mut(span).ty = Some(span_self_ty);
+        if let SymbolKind::Struct { type_params, .. } = &mut symbols.get_mut(span).kind {
+            type_params.push(span_t);
+        }
+
+        let readonly_span_member_scope =
+            symbols.create_scope(ScopeKind::Type(SymbolId::DUMMY), Some(prelude_scope));
+        let readonly_span = symbols
+            .declare(
+                prelude_scope,
+                builtin_symbol(
+                    "ReadonlySpan",
+                    SymbolKind::Struct {
+                        type_params: Vec::new(),
+                        member_scope: readonly_span_member_scope,
+                        implements: Vec::new(),
+                        constructor: None,
+                        fields: Vec::new(),
+                    },
+                ),
+            )
+            .expect("Prelude `ReadonlySpan` must not collide");
+        symbols.scope_mut(readonly_span_member_scope).kind = ScopeKind::Type(readonly_span);
+        let (readonly_span_t, readonly_span_t_ty) =
+            declare_builtin_type_param(symbols, types, readonly_span, "T", 0);
+        let readonly_span_self_ty = types.intern_named(readonly_span, vec![readonly_span_t_ty]);
+        symbols.get_mut(readonly_span).ty = Some(readonly_span_self_ty);
+        if let SymbolKind::Struct { type_params, .. } = &mut symbols.get_mut(readonly_span).kind {
+            type_params.push(readonly_span_t);
+        }
+
         let array_member_scope =
             symbols.create_scope(ScopeKind::Type(SymbolId::DUMMY), Some(prelude_scope));
         let array = symbols
@@ -360,6 +440,17 @@ impl PreludeSymbols {
         if let SymbolKind::Class { type_params, .. } = &mut symbols.get_mut(array).kind {
             type_params.push(array_t);
         }
+
+        let opt_end_param = (
+            "end",
+            FnParamTy {
+                ty: opt_i32_ty,
+                is_optional: true,
+                is_question_optional: true,
+                is_rest: false,
+                is_readonly: false,
+            },
+        );
 
         let array_length = declare_builtin_readonly_field(
             symbols,
@@ -393,24 +484,180 @@ impl PreludeSymbols {
             array,
             array_member_scope,
             "slice",
+            &[("start", FnParamTy::required(types.i32())), opt_end_param.clone()],
+            array_self_ty,
+        );
+        let array_swap = declare_builtin_method(
+            symbols,
+            types,
+            array,
+            array_member_scope,
+            "swap",
             &[
-                ("start", FnParamTy::required(types.i32())),
-                (
-                    "end",
-                    FnParamTy {
-                        ty: opt_i32_ty,
-                        is_optional: true,
-                        is_question_optional: true,
-                        is_rest: false,
-                        is_readonly: false,
+                ("i", FnParamTy::required(types.i32())),
+                ("j", FnParamTy::required(types.i32())),
+            ],
+            types.void(),
+        );
+        let array_span_ret_ty = types.intern_named(span, vec![array_t_ty]);
+        let array_as_span = declare_builtin_method(
+            symbols,
+            types,
+            array,
+            array_member_scope,
+            "asSpan",
+            &[],
+            array_span_ret_ty,
+        );
+        let array_ro_span_ret_ty = types.intern_named(readonly_span, vec![array_t_ty]);
+        let array_as_readonly_span = declare_builtin_method(
+            symbols,
+            types,
+            array,
+            array_member_scope,
+            "asReadonlySpan",
+            &[],
+            array_ro_span_ret_ty,
+        );
+
+        let readonly_array_member_scope =
+            symbols.create_scope(ScopeKind::Type(SymbolId::DUMMY), Some(prelude_scope));
+        let readonly_array = symbols
+            .declare(
+                prelude_scope,
+                builtin_symbol(
+                    "ReadonlyArray",
+                    SymbolKind::Class {
+                        type_params: Vec::new(),
+                        member_scope: readonly_array_member_scope,
+                        base_class: Some(object_ty),
+                        implements: Vec::new(),
+                        constructor: None,
                     },
                 ),
+            )
+            .expect("Prelude `ReadonlyArray` must not collide");
+        symbols.scope_mut(readonly_array_member_scope).kind = ScopeKind::Type(readonly_array);
+        let (readonly_array_t, readonly_array_t_ty) =
+            declare_builtin_type_param(symbols, types, readonly_array, "T", 0);
+        let readonly_array_self_ty = types.intern_named(readonly_array, vec![readonly_array_t_ty]);
+        symbols.get_mut(readonly_array).ty = Some(readonly_array_self_ty);
+        if let SymbolKind::Class { type_params, .. } = &mut symbols.get_mut(readonly_array).kind {
+            type_params.push(readonly_array_t);
+        }
+
+        let readonly_array_length = declare_builtin_readonly_field(
+            symbols,
+            readonly_array,
+            readonly_array_member_scope,
+            "length",
+            types.i32(),
+        );
+        let ro_arr_slice_ret_ty = types.intern_named(array, vec![readonly_array_t_ty]);
+        let readonly_array_slice = declare_builtin_method(
+            symbols,
+            types,
+            readonly_array,
+            readonly_array_member_scope,
+            "slice",
+            &[("start", FnParamTy::required(types.i32())), opt_end_param.clone()],
+            ro_arr_slice_ret_ty,
+        );
+        let ro_arr_span_ret_ty = types.intern_named(readonly_span, vec![readonly_array_t_ty]);
+        let readonly_array_as_readonly_span = declare_builtin_method(
+            symbols,
+            types,
+            readonly_array,
+            readonly_array_member_scope,
+            "asReadonlySpan",
+            &[],
+            ro_arr_span_ret_ty,
+        );
+
+        let span_length = declare_builtin_readonly_field(
+            symbols,
+            span,
+            span_member_scope,
+            "length",
+            types.i32(),
+        );
+        if let SymbolKind::Struct { fields, .. } = &mut symbols.get_mut(span).kind {
+            fields.push(span_length);
+        }
+        let span_slice_ret_ty = types.intern_named(array, vec![span_t_ty]);
+        let span_slice = declare_builtin_method(
+            symbols,
+            types,
+            span,
+            span_member_scope,
+            "slice",
+            &[("start", FnParamTy::required(types.i32())), opt_end_param.clone()],
+            span_slice_ret_ty,
+        );
+        let span_slice_view = declare_builtin_method(
+            symbols,
+            types,
+            span,
+            span_member_scope,
+            "sliceView",
+            &[("start", FnParamTy::required(types.i32())), opt_end_param.clone()],
+            span_self_ty,
+        );
+        let span_ro_ret_ty = types.intern_named(readonly_span, vec![span_t_ty]);
+        let span_as_readonly_span = declare_builtin_method(
+            symbols,
+            types,
+            span,
+            span_member_scope,
+            "asReadonlySpan",
+            &[],
+            span_ro_ret_ty,
+        );
+        let span_swap = declare_builtin_method(
+            symbols,
+            types,
+            span,
+            span_member_scope,
+            "swap",
+            &[
+                ("i", FnParamTy::required(types.i32())),
+                ("j", FnParamTy::required(types.i32())),
             ],
-            array_self_ty,
+            types.void(),
+        );
+
+        let readonly_span_length = declare_builtin_readonly_field(
+            symbols,
+            readonly_span,
+            readonly_span_member_scope,
+            "length",
+            types.i32(),
+        );
+        if let SymbolKind::Struct { fields, .. } = &mut symbols.get_mut(readonly_span).kind {
+            fields.push(readonly_span_length);
+        }
+        let ro_span_slice_ret_ty = types.intern_named(array, vec![readonly_span_t_ty]);
+        let readonly_span_slice = declare_builtin_method(
+            symbols,
+            types,
+            readonly_span,
+            readonly_span_member_scope,
+            "slice",
+            &[("start", FnParamTy::required(types.i32())), opt_end_param.clone()],
+            ro_span_slice_ret_ty,
+        );
+        let readonly_span_slice_view = declare_builtin_method(
+            symbols,
+            types,
+            readonly_span,
+            readonly_span_member_scope,
+            "sliceView",
+            &[("start", FnParamTy::required(types.i32())), opt_end_param],
+            readonly_span_self_ty,
         );
 
         // ---------------------------------------------------------------------
-        // 6. Map<K, V> (size: int, keys, clear, delete)
+        // 6. Map<K, V> and ReadonlyMap<K, V>
         // ---------------------------------------------------------------------
         let map_member_scope =
             symbols.create_scope(ScopeKind::Type(SymbolId::DUMMY), Some(prelude_scope));
@@ -469,6 +716,54 @@ impl PreludeSymbols {
             "delete",
             &[("key", FnParamTy::required(map_k_ty))],
             types.bool(),
+        );
+
+        let readonly_map_member_scope =
+            symbols.create_scope(ScopeKind::Type(SymbolId::DUMMY), Some(prelude_scope));
+        let readonly_map = symbols
+            .declare(
+                prelude_scope,
+                builtin_symbol(
+                    "ReadonlyMap",
+                    SymbolKind::Class {
+                        type_params: Vec::new(),
+                        member_scope: readonly_map_member_scope,
+                        base_class: Some(object_ty),
+                        implements: Vec::new(),
+                        constructor: None,
+                    },
+                ),
+            )
+            .expect("Prelude `ReadonlyMap` must not collide");
+        symbols.scope_mut(readonly_map_member_scope).kind = ScopeKind::Type(readonly_map);
+        let (readonly_map_k, readonly_map_k_ty) =
+            declare_builtin_type_param(symbols, types, readonly_map, "K", 0);
+        let (readonly_map_v, readonly_map_v_ty) =
+            declare_builtin_type_param(symbols, types, readonly_map, "V", 1);
+        let readonly_map_self_ty =
+            types.intern_named(readonly_map, vec![readonly_map_k_ty, readonly_map_v_ty]);
+        symbols.get_mut(readonly_map).ty = Some(readonly_map_self_ty);
+        if let SymbolKind::Class { type_params, .. } = &mut symbols.get_mut(readonly_map).kind {
+            type_params.push(readonly_map_k);
+            type_params.push(readonly_map_v);
+        }
+
+        let readonly_map_size = declare_builtin_readonly_field(
+            symbols,
+            readonly_map,
+            readonly_map_member_scope,
+            "size",
+            types.i32(),
+        );
+        let ro_map_array_k_ty = types.intern_named(array, vec![readonly_map_k_ty]);
+        let readonly_map_keys = declare_builtin_method(
+            symbols,
+            types,
+            readonly_map,
+            readonly_map_member_scope,
+            "keys",
+            &[],
+            ro_map_array_k_ty,
         );
 
         // ---------------------------------------------------------------------
@@ -589,6 +884,26 @@ impl PreludeSymbols {
             array_push,
             array_pop,
             array_slice,
+            array_swap,
+            array_as_span,
+            array_as_readonly_span,
+            readonly_array,
+            readonly_array_t,
+            readonly_array_length,
+            readonly_array_slice,
+            readonly_array_as_readonly_span,
+            span,
+            span_t,
+            span_length,
+            span_slice,
+            span_slice_view,
+            span_as_readonly_span,
+            span_swap,
+            readonly_span,
+            readonly_span_t,
+            readonly_span_length,
+            readonly_span_slice,
+            readonly_span_slice_view,
             map,
             map_k,
             map_v,
@@ -596,6 +911,11 @@ impl PreludeSymbols {
             map_keys,
             map_clear,
             map_delete,
+            readonly_map,
+            readonly_map_k,
+            readonly_map_v,
+            readonly_map_size,
+            readonly_map_keys,
             console,
             console_type,
             console_log,
@@ -615,10 +935,34 @@ impl PreludeSymbols {
         types.intern_named(self.array, vec![elem])
     }
 
+    /// Constructs the normalized [`TyId`] for `ReadonlyArray<elem>` (canonical form of `readonly T[]`).
+    #[inline]
+    pub fn readonly_array_ty(&self, types: &mut TypeInterner, elem: TyId) -> TyId {
+        types.intern_named(self.readonly_array, vec![elem])
+    }
+
+    /// Constructs the normalized [`TyId`] for `Span<elem>`.
+    #[inline]
+    pub fn span_ty(&self, types: &mut TypeInterner, elem: TyId) -> TyId {
+        types.intern_named(self.span, vec![elem])
+    }
+
+    /// Constructs the normalized [`TyId`] for `ReadonlySpan<elem>`.
+    #[inline]
+    pub fn readonly_span_ty(&self, types: &mut TypeInterner, elem: TyId) -> TyId {
+        types.intern_named(self.readonly_span, vec![elem])
+    }
+
     /// Constructs the normalized [`TyId`] for `Map<key, value>`.
     #[inline]
     pub fn map_ty(&self, types: &mut TypeInterner, key: TyId, value: TyId) -> TyId {
         types.intern_named(self.map, vec![key, value])
+    }
+
+    /// Constructs the normalized [`TyId`] for `ReadonlyMap<key, value>`.
+    #[inline]
+    pub fn readonly_map_ty(&self, types: &mut TypeInterner, key: TyId, value: TyId) -> TyId {
+        types.intern_named(self.readonly_map, vec![key, value])
     }
 
     /// Returns the inner `T` if `ty` is `Option<T>`.
@@ -641,6 +985,40 @@ impl PreludeSymbols {
         }
     }
 
+    /// Returns the element type `T` if `ty` is `ReadonlyArray<T>` (`readonly T[]`).
+    pub fn as_readonly_array(&self, types: &TypeInterner, ty: TyId) -> Option<TyId> {
+        match types.get(ty) {
+            Ty::Named { symbol, type_args }
+                if *symbol == self.readonly_array && type_args.len() == 1 =>
+            {
+                Some(type_args[0])
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns the element type `T` if `ty` is `Span<T>`.
+    pub fn as_span(&self, types: &TypeInterner, ty: TyId) -> Option<TyId> {
+        match types.get(ty) {
+            Ty::Named { symbol, type_args } if *symbol == self.span && type_args.len() == 1 => {
+                Some(type_args[0])
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns the element type `T` if `ty` is `ReadonlySpan<T>`.
+    pub fn as_readonly_span(&self, types: &TypeInterner, ty: TyId) -> Option<TyId> {
+        match types.get(ty) {
+            Ty::Named { symbol, type_args }
+                if *symbol == self.readonly_span && type_args.len() == 1 =>
+            {
+                Some(type_args[0])
+            }
+            _ => None,
+        }
+    }
+
     /// Returns `(K, V)` if `ty` is `Map<K, V>`.
     pub fn as_map(&self, types: &TypeInterner, ty: TyId) -> Option<(TyId, TyId)> {
         match types.get(ty) {
@@ -648,6 +1026,72 @@ impl PreludeSymbols {
                 Some((type_args[0], type_args[1]))
             }
             _ => None,
+        }
+    }
+
+    /// Returns `(K, V)` if `ty` is `ReadonlyMap<K, V>`.
+    pub fn as_readonly_map(&self, types: &TypeInterner, ty: TyId) -> Option<(TyId, TyId)> {
+        match types.get(ty) {
+            Ty::Named { symbol, type_args }
+                if *symbol == self.readonly_map && type_args.len() == 2 =>
+            {
+                Some((type_args[0], type_args[1]))
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if `ty` is a second-class borrow type (`&T`, `&const T`, `Span<T>`, or `ReadonlySpan<T>`).
+    #[inline]
+    pub fn is_second_class_borrow(&self, types: &TypeInterner, ty: TyId) -> bool {
+        if ty.is_dummy() {
+            return false;
+        }
+        matches!(types.get(ty), Ty::Reference { .. })
+            || self.as_span(types, ty).is_some()
+            || self.as_readonly_span(types, ty).is_some()
+    }
+
+    /// Returns `true` if `ty` is or embeds a second-class borrow type inside composite value/container slots.
+    pub fn contains_second_class_borrow(&self, types: &TypeInterner, ty: TyId) -> bool {
+        let mut visited = std::collections::HashSet::new();
+        self.contains_second_class_borrow_inner(types, ty, &mut visited)
+    }
+
+    /// Recursively checks `ty` for embedded second-class borrow types with cycle guarding.
+    fn contains_second_class_borrow_inner(
+        &self,
+        types: &TypeInterner,
+        ty: TyId,
+        visited: &mut std::collections::HashSet<TyId>,
+    ) -> bool {
+        if ty.is_dummy() || !visited.insert(ty) {
+            return false;
+        }
+        if self.is_second_class_borrow(types, ty) {
+            return true;
+        }
+        match types.get(ty) {
+            Ty::Pointer { elem, .. } | Ty::FixedArray { elem, .. } => {
+                self.contains_second_class_borrow_inner(types, *elem, visited)
+            }
+            Ty::Tuple(elems) => elems
+                .iter()
+                .any(|&e| self.contains_second_class_borrow_inner(types, e, visited)),
+            Ty::AnonymousStruct { fields, .. } => fields
+                .iter()
+                .any(|f| self.contains_second_class_borrow_inner(types, f.ty, visited)),
+            Ty::Named { type_args, .. } => type_args
+                .iter()
+                .any(|&a| self.contains_second_class_borrow_inner(types, a, visited)),
+            Ty::Primitive(_)
+            | Ty::Reference { .. }
+            | Ty::Function(_)
+            | Ty::TypeParam { .. }
+            | Ty::SelfType
+            | Ty::IntLiteral(_)
+            | Ty::TypeVar(_)
+            | Ty::Error => false,
         }
     }
 

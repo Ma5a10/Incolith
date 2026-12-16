@@ -10,6 +10,7 @@
 
 mod check_core_test;
 mod collect_test;
+mod data_oriented_foundation_test;
 mod diagnostic_test;
 mod infer_test;
 mod model_test;

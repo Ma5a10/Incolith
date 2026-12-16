@@ -27,6 +27,7 @@ pub(crate) fn can_start_type_kind(kind: TokenKind) -> bool {
                 | TokenKind::OpenParen
                 | TokenKind::Star
                 | TokenKind::And
+                | TokenKind::Readonly
                 | TokenKind::OpenBracket
                 | TokenKind::OpenBrace
                 | TokenKind::This
@@ -106,8 +107,11 @@ impl<'a> Parser<'a> {
             }
         }
 
-        // 3. Prefix pointer / reference types: `*T`, `*const T`, `&T`, `&const T`
-        if self.at(TokenKind::Star) || self.at(TokenKind::And) {
+        // 3. Prefix pointer / reference / readonly types: `*T`, `*const T`, `&T`, `&const T`, `readonly T[]`
+        if matches!(
+            self.current_kind(),
+            TokenKind::Star | TokenKind::And | TokenKind::Readonly
+        ) {
             return self.parse_prefix_type();
         }
 
@@ -115,8 +119,15 @@ impl<'a> Parser<'a> {
         self.parse_type_or_postfix()
     }
 
+    /// Parses a prefix pointer (`*T`, `*const T`), reference (`&T`, `&const T`), or `readonly` type.
     fn parse_prefix_type(&mut self) -> ParseResult<Type> {
         let op_tok = self.bump();
+        if op_tok.kind == TokenKind::Readonly {
+            let inner = self.parse_type()?;
+            let span = self.span_from(op_tok.span);
+            let id = self.alloc_id();
+            return Ok(Type::readonly(inner, span).with_id(id));
+        }
         let is_const = self.eat(TokenKind::Const).is_some();
         let elem = self.parse_type()?;
         let span = self.span_from(op_tok.span);
@@ -428,10 +439,22 @@ impl<'a> Parser<'a> {
         Ok(params)
     }
 
+    /// Parses a single parameter inside a function type signature, disambiguating `readonly` modifier vs `readonly T[]`.
     fn parse_function_type_param(&mut self) -> ParseResult<FunctionTypeParam> {
         let start = self.current_span();
         let is_rest = self.eat(TokenKind::Ellipsis).is_some();
-        let is_readonly = self.eat(TokenKind::Readonly).is_some();
+        // Treat `readonly` as a parameter modifier only when followed by a named parameter (`ident :` or `ident ?:`).
+        let is_readonly = if self.at(TokenKind::Readonly)
+            && self.peek_kind(1) == TokenKind::Identifier
+            && (self.peek_kind(2) == TokenKind::Colon
+                || (self.peek_kind(2) == TokenKind::Question
+                    && self.peek_kind(3) == TokenKind::Colon))
+        {
+            self.bump();
+            true
+        } else {
+            false
+        };
 
         let (name, is_optional, ty) = if self.at(TokenKind::Identifier)
             && (self.peek_kind(1) == TokenKind::Colon

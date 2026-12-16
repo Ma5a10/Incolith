@@ -619,7 +619,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         )
     }
 
-    /// Checks `&target`, propagating optional expected pointer/reference types and mutability rules.
+    /// Checks `&target`, enforcing strict addressable lvalue rules and element-type invariance.
     fn check_address_of(
         &mut self,
         expr: &'ast Expr,
@@ -627,7 +627,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         expected: Option<TyId>,
     ) -> TyId {
         let target_ty = self.synth_expr(target);
-        let mut_res = self.check_lvalue_mutable(target);
+        let mut_res = self.check_addressable_lvalue(target);
         let is_mutable = match mut_res {
             Ok(m) => m,
             Err(LvalueError::Immutable(_)) => false,
@@ -635,7 +635,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 self.diagnostics.push(diagnostic::invalid_cast_or_operator(
                     self.file_id,
                     target.span,
-                    "Cannot take address or reference of a non-lvalue expression",
+                    "Cannot take address or reference of a non-addressable expression",
                 ));
                 return self.record_node_type(expr.id, self.types.error());
             }
@@ -648,20 +648,10 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                         self.diagnostics.push(diagnostic::immutable_mutation(
                             self.file_id,
                             target.span,
-                            "Cannot take mutable pointer `*T` from an immutable `const` target",
+                            "Cannot take mutable pointer `*T` from an immutable `const` or `readonly` target",
                         ));
                     }
-                    self.state.infer.check_assignable(
-                        self.types,
-                        self.symbols,
-                        self.prelude,
-                        self.diagnostics,
-                        self.file_id,
-                        self.options.pointer_width,
-                        target_ty,
-                        elem,
-                        target.span,
-                    );
+                    let _ = self.unify_resolved_pair(target.span, elem, target_ty);
                     return self.record_node_type(expr.id, exp_ty);
                 }
                 Ty::Reference { is_const, elem } => {
@@ -669,20 +659,10 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                         self.diagnostics.push(diagnostic::immutable_mutation(
                             self.file_id,
                             target.span,
-                            "Cannot take mutable reference `&T` from an immutable `const` target",
+                            "Cannot take mutable reference `&T` from an immutable `const` or `readonly` target",
                         ));
                     }
-                    self.state.infer.check_assignable(
-                        self.types,
-                        self.symbols,
-                        self.prelude,
-                        self.diagnostics,
-                        self.file_id,
-                        self.options.pointer_width,
-                        target_ty,
-                        elem,
-                        target.span,
-                    );
+                    let _ = self.unify_resolved_pair(target.span, elem, target_ty);
                     return self.record_node_type(expr.id, exp_ty);
                 }
                 _ => {}
@@ -1137,19 +1117,27 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         self.synth_expr(target)
     }
 
-    /// Checks whether a pre-synthesized `expr` is a valid lvalue and returns `Ok(true)` if mutable.
+    /// Checks whether a pre-synthesized `expr` is a valid mutable assignment lvalue (`Ok(true)` if mutable).
     fn check_lvalue_mutable(&self, expr: &'ast Expr) -> Result<bool, LvalueError> {
-        self.check_lvalue_mutable_inner(expr, true)
+        self.check_lvalue_access(expr, true, false)
     }
 
-    /// Recursively checks lvalue mutability; `this` is disallowed at root (`this = ...`) but mutable as a value receiver (`this.x = ...`).
-    fn check_lvalue_mutable_inner(
+    /// Checks whether a pre-synthesized `expr` is an addressable memory location for `&expr` (`Ok(true)` if mutable).
+    fn check_addressable_lvalue(&self, expr: &'ast Expr) -> Result<bool, LvalueError> {
+        self.check_lvalue_access(expr, true, true)
+    }
+
+    /// Shared lvalue validator parameterized by `addressable_only` (rejecting accessors, maps, and strings when `true`).
+    fn check_lvalue_access(
         &self,
         expr: &'ast Expr,
         is_root: bool,
+        addressable_only: bool,
     ) -> Result<bool, LvalueError> {
         match &expr.kind {
-            ExprKind::Parenthesized(inner) => self.check_lvalue_mutable_inner(inner, is_root),
+            ExprKind::Parenthesized(inner) => {
+                self.check_lvalue_access(inner, is_root, addressable_only)
+            }
             ExprKind::This => {
                 if is_root {
                     Err(LvalueError::NotAssignable)
@@ -1198,7 +1186,9 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                             match &self.symbols.get(member_id).kind {
                                 SymbolKind::Field { is_readonly, .. } => Ok(!*is_readonly),
                                 SymbolKind::Accessor { setter, .. } => {
-                                    if setter.is_some() {
+                                    if addressable_only {
+                                        Err(LvalueError::NotAssignable)
+                                    } else if setter.is_some() {
                                         Ok(true)
                                     } else {
                                         Err(LvalueError::Immutable(
@@ -1247,7 +1237,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                             ));
                         }
                         if subtype::is_value_type(self.types, self.symbols, recv_res) {
-                            return self.check_lvalue_mutable_inner(recv, false);
+                            return self.check_lvalue_access(recv, false, addressable_only);
                         }
                         if let Ty::Reference { is_const, .. } | Ty::Pointer { is_const, .. } =
                             self.types.get(recv_res)
@@ -1259,6 +1249,9 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                         Ok(true)
                     }
                     SymbolKind::Accessor { setter, .. } => {
+                        if addressable_only {
+                            return Err(LvalueError::NotAssignable);
+                        }
                         if setter.is_none() {
                             return Err(LvalueError::Immutable(
                                 "Cannot assign to a getter-only property without a `set` accessor",
@@ -1284,13 +1277,69 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 if self.types.is_error(recv_res) {
                     return Ok(true);
                 }
-                match self.types.get(recv_res) {
-                    Ty::FixedArray { .. } => self.check_lvalue_mutable_inner(recv, false),
-                    Ty::Pointer { is_const, .. } | Ty::Reference { is_const, .. } => Ok(!*is_const),
-                    Ty::Primitive(PrimitiveTy::String) => Err(LvalueError::Immutable(
-                        "Cannot mutate individual characters of an immutable `string`",
-                    )),
-                    _ => Ok(true),
+                let (ref_is_const, inner_ty) = match self.types.get(recv_res) {
+                    Ty::Reference { is_const, elem } => (*is_const, *elem),
+                    _ => (false, recv_res),
+                };
+
+                if self.prelude.as_array(self.types, inner_ty).is_some()
+                    || self.prelude.as_span(self.types, inner_ty).is_some()
+                {
+                    return Ok(!ref_is_const);
+                }
+                if self.prelude.as_readonly_array(self.types, inner_ty).is_some()
+                    || self.prelude.as_readonly_span(self.types, inner_ty).is_some()
+                {
+                    return if addressable_only {
+                        Ok(false)
+                    } else {
+                        Err(LvalueError::Immutable(
+                            "Cannot mutate elements of a readonly array or span view",
+                        ))
+                    };
+                }
+                if self.prelude.as_map(self.types, inner_ty).is_some() {
+                    return if addressable_only {
+                        Err(LvalueError::NotAssignable)
+                    } else {
+                        Ok(!ref_is_const)
+                    };
+                }
+                if self.prelude.as_readonly_map(self.types, inner_ty).is_some() {
+                    return if addressable_only {
+                        Err(LvalueError::NotAssignable)
+                    } else {
+                        Err(LvalueError::Immutable(
+                            "Cannot mutate entries of a `ReadonlyMap`",
+                        ))
+                    };
+                }
+
+                match self.types.get(inner_ty) {
+                    Ty::FixedArray { .. } => {
+                        if ref_is_const {
+                            Ok(false)
+                        } else {
+                            self.check_lvalue_access(recv, false, addressable_only)
+                        }
+                    }
+                    Ty::Pointer { is_const, .. } => Ok(!*is_const && !ref_is_const),
+                    Ty::Primitive(PrimitiveTy::String) => {
+                        if addressable_only {
+                            Err(LvalueError::NotAssignable)
+                        } else {
+                            Err(LvalueError::Immutable(
+                                "Cannot mutate individual characters of an immutable `string`",
+                            ))
+                        }
+                    }
+                    _ => {
+                        if addressable_only {
+                            Err(LvalueError::NotAssignable)
+                        } else {
+                            Ok(true)
+                        }
+                    }
                 }
             }
             ExprKind::UnaryPrefix {
@@ -1944,7 +1993,13 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             _ => recv_ty,
         };
 
-        if let Some(elem_ty) = self.prelude.as_array(self.types, unwrapped) {
+        if let Some(elem_ty) = self
+            .prelude
+            .as_array(self.types, unwrapped)
+            .or_else(|| self.prelude.as_readonly_array(self.types, unwrapped))
+            .or_else(|| self.prelude.as_span(self.types, unwrapped))
+            .or_else(|| self.prelude.as_readonly_span(self.types, unwrapped))
+        {
             let idx_ty = self.synth_expr(index);
             self.state.infer.require_integer(
                 self.types,
@@ -1958,7 +2013,11 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             return elem_ty;
         }
 
-        if let Some((key_ty, val_ty)) = self.prelude.as_map(self.types, unwrapped) {
+        if let Some((key_ty, val_ty)) = self
+            .prelude
+            .as_map(self.types, unwrapped)
+            .or_else(|| self.prelude.as_readonly_map(self.types, unwrapped))
+        {
             self.check_expr(index, key_ty);
             return self.prelude.option_ty(self.types, val_ty);
         }
@@ -2125,6 +2184,45 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                     let sub_fn = substitute_type(self.types, callee_ty, &subst);
                     if let Ty::Function(f) = self.types.get(sub_fn) {
                         fn_ty = f.clone();
+                    }
+                }
+            }
+        }
+
+        // Enforce mutability when calling `.asSpan()` on a fixed-size array value receiver.
+        if let ExprKind::Member {
+            target,
+            is_optional: false,
+            ..
+        } = &callee.kind
+        {
+            if self.module.resolution(callee.id)
+                == Some(Resolution::Member(self.prelude.array_as_span))
+            {
+                if let Some(recv_ty) = self.module.node_type(target.id) {
+                    let recv_res = self.state.infer.resolve_shallow(self.types, recv_ty);
+                    let inner_ty = match self.types.get(recv_res) {
+                        Ty::Reference { elem, .. } => *elem,
+                        _ => recv_res,
+                    };
+                    if matches!(self.types.get(inner_ty), Ty::FixedArray { .. }) {
+                        match self.check_lvalue_mutable(target) {
+                            Ok(true) => {}
+                            Ok(false) | Err(LvalueError::Immutable(_)) => {
+                                self.diagnostics.push(diagnostic::immutable_mutation(
+                                    self.file_id,
+                                    target.span,
+                                    "Cannot call `.asSpan()` on an immutable `const` fixed-size array; use `.asReadonlySpan()` instead",
+                                ));
+                            }
+                            Err(LvalueError::NotAssignable) => {
+                                self.diagnostics.push(diagnostic::immutable_mutation(
+                                    self.file_id,
+                                    target.span,
+                                    "Cannot call `.asSpan()` on a temporary fixed-size array value; bind it to a `let` variable or use `.asReadonlySpan()`",
+                                ));
+                            }
+                        }
                     }
                 }
             }
@@ -2773,9 +2871,9 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         self.types.string()
     }
 
-    /// Type-checks an array literal `[e1, e2, ...]` with optional expected `Array<T>` or `T[N]` context.
+    /// Type-checks an array literal `[e1, e2, ...]` with optional expected `Array<T>`, `ReadonlyArray<T>`, or `T[N]` context.
     ///
-    /// When `expected` is `Array<T>` or `T[N]`, element types are checked contextually (along with
+    /// When `expected` is `Array<T>`, `ReadonlyArray<T>`, or `T[N]`, element types are checked contextually (along with
     /// fixed-length validation when no spread is present). Unannotated empty literals `[]` emit `E2008`.
     /// Otherwise, elements and spread arrays are synthesized and unified via a common user-defined base
     /// class or unification into `Array<T>`, then checked against any remaining `expected` type.
@@ -2786,10 +2884,42 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         expected: Option<TyId>,
     ) -> TyId {
         if let Some(exp_ty) = expected {
-            if let Some(exp_elem) = self.prelude.as_array(self.types, exp_ty) {
+            if let Some(exp_elem) = self
+                .prelude
+                .as_array(self.types, exp_ty)
+                .or_else(|| self.prelude.as_readonly_array(self.types, exp_ty))
+            {
                 for el in elems {
                     if el.is_spread {
-                        self.check_expr(&el.expr, exp_ty);
+                        if is_contextual_value_expr(&el.expr) {
+                            self.check_expr(&el.expr, exp_ty);
+                        } else {
+                            let raw = self.synth_expr(&el.expr);
+                            let res = self.state.infer.resolve_shallow(self.types, raw);
+                            if let Some(spread_elem) = self.extract_spread_array_elem(res) {
+                                self.state.infer.check_assignable(
+                                    self.types,
+                                    self.symbols,
+                                    self.prelude,
+                                    self.diagnostics,
+                                    self.file_id,
+                                    self.options.pointer_width,
+                                    spread_elem,
+                                    exp_elem,
+                                    el.span,
+                                );
+                            } else if !self.types.is_error(res) {
+                                let found = self.types.format_ty(res, self.symbols);
+                                self.diagnostics.push(diagnostic::invalid_cast_or_operator(
+                                    self.file_id,
+                                    el.span,
+                                    format!(
+                                        "Spread element in array literal must be an array or span, found `{}`",
+                                        found
+                                    ),
+                                ));
+                            }
+                        }
                     } else {
                         self.check_expr(&el.expr, exp_elem);
                     }
@@ -2837,10 +2967,8 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             let el_ty = if el.is_spread {
                 let raw = self.synth_expr(&el.expr);
                 let res = self.state.infer.resolve_shallow(self.types, raw);
-                if let Some(inner) = self.prelude.as_array(self.types, res) {
+                if let Some(inner) = self.extract_spread_array_elem(res) {
                     inner
-                } else if let Ty::FixedArray { elem, .. } = self.types.get(res) {
-                    *elem
                 } else if self.types.is_error(res) {
                     res
                 } else {
@@ -2849,7 +2977,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                         self.file_id,
                         el.span,
                         format!(
-                            "Spread element in array literal must be an array, found `{}`",
+                            "Spread element in array literal must be an array or span, found `{}`",
                             found
                         ),
                     ));
@@ -2907,6 +3035,19 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             );
         }
         out_ty
+    }
+
+    /// Extracts the element type of an array or span spread operand, or `None` if not spreadable.
+    fn extract_spread_array_elem(&self, ty: TyId) -> Option<TyId> {
+        self.prelude
+            .as_array(self.types, ty)
+            .or_else(|| self.prelude.as_readonly_array(self.types, ty))
+            .or_else(|| self.prelude.as_span(self.types, ty))
+            .or_else(|| self.prelude.as_readonly_span(self.types, ty))
+            .or_else(|| match self.types.get(ty) {
+                Ty::FixedArray { elem, .. } => Some(*elem),
+                _ => None,
+            })
     }
 
     /// Checks `None`, `Option.None`, `Some(v)`, or `Option.Some(v)` contextually under `Option<inner_ty>`.

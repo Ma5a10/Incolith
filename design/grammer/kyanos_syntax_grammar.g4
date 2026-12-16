@@ -352,11 +352,13 @@ externParameterList:
 // conditional branches. - Pointers vs References: * Raw Pointers: '*T' (mutable raw pointer),
 // '*const T' (immutable raw pointer), 'rawptr' (void*). * References: '&T' (mutable reference),
 // '&const T' (immutable reference). * No 'mut' keyword; mutability is uniformly governed by
-// presence/absence of 'const'. * Second-Class References: Restricted to local variables and
-// function parameters to prevent dangling pointers (cannot be returned from functions or stored in
-// class/struct fields). - Arrays: * 'T[]': Dynamic array (heap-allocated, ORC managed, resizable).
-// * 'T[N]': Fixed-size array (stack value type, inlined in structs, pass-by-value copy unless
-// '&T[N]'). - Syntactic Sugar: 'T?' is syntactic sugar for 'Option<T>'.
+// presence/absence of 'const'. * Second-Class Borrows: '&T', '&const T', 'Span<T>', and
+// 'ReadonlySpan<T>' are restricted to local variables and function parameters to prevent dangling
+// pointers (cannot be returned from user functions or stored in class/struct fields). - Arrays: *
+// 'T[]': Dynamic array (heap-allocated, ORC managed, resizable). * 'readonly T[]': Readonly dynamic
+// array view (sugar for 'ReadonlyArray<T>', prefix precedence matching '*' and '&'). * 'T[N]':
+// Fixed-size array (stack value type, inlined in structs, pass-by-value copy unless '&T[N]' or
+// '.asSpan()'). - Syntactic Sugar: 'T?' is syntactic sugar for 'Option<T>'.
 
 returnType: type_ | typePredicate;
 
@@ -364,7 +366,7 @@ typePredicate: Identifier Is type_;
 
 type_: functionType | prefixType | typeOrPostfix;
 
-prefixType: pointerType | referenceType;
+prefixType: pointerType | referenceType | readonlyType;
 
 typeOrPostfix:
 	primaryType									# PrimaryTypeWrap
@@ -418,6 +420,9 @@ pointerType: Star Const? type_;
 // Reference Types: '&T' (mutable reference), '&const T' (immutable reference)
 referenceType: And Const? type_;
 
+// Readonly Type Prefix: 'readonly T[]' (validated in sema to require a dynamic array inner type)
+readonlyType: Readonly type_;
+
 // Tuple Type: [T, U, V] (stack value type)
 tupleType:
 	OpenBracket (type_ (Comma type_)* Comma?)? CloseBracket;
@@ -435,6 +440,8 @@ anonymousStructMember:
 	| Semicolon;
 
 // Function Type: (x: int, y: int) => int or (int, int) => int
+// Note: 'Readonly' acts as a parameter modifier only before a named parameter ('Identifier (Question)? Colon');
+// unnamed parameters starting with 'readonly' (e.g. '(readonly int[]) => void') parse via 'type_'.
 functionType:
 	typeParameters? OpenParen functionTypeParamList? CloseParen Arrow returnType;
 
@@ -442,7 +449,7 @@ functionTypeParamList:
 	functionTypeParam (Comma functionTypeParam)* Comma?;
 
 functionTypeParam:
-	Ellipsis? Readonly? (Identifier Question? Colon)? type_;
+	Ellipsis? (Readonly? Identifier Question? Colon)? type_;
 
 typeParameters: LessThan typeParameterList GreaterThan;
 

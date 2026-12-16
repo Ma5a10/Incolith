@@ -344,6 +344,8 @@ pub enum TypeKind {
     ReferenceType { is_const: bool, elem: Box<Type> },
     /// Dynamic array: `T[]`.
     DynamicArray(Box<Type>),
+    /// Readonly prefix type annotation: `readonly T[]`.
+    Readonly(Box<Type>),
     /// Fixed-size array: `T[N]`.
     FixedArray { elem: Box<Type>, size: ArraySize },
     /// Syntactic sugar for `Option<T>`: `T?`.
@@ -425,8 +427,14 @@ impl Type {
         )
     }
 
+    /// Constructs a dynamic array type node (`T[]`).
     pub fn dynamic_array(elem: Type, span: Span) -> Self {
         Self::new(TypeKind::DynamicArray(Box::new(elem)), span)
+    }
+
+    /// Constructs a `readonly` prefix type node (`readonly T[]`).
+    pub fn readonly(inner: Type, span: Span) -> Self {
+        Self::new(TypeKind::Readonly(Box::new(inner)), span)
     }
 
     pub fn fixed_array(elem: Type, size: ArraySize, span: Span) -> Self {
