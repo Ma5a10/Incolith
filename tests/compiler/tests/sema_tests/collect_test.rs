@@ -294,6 +294,8 @@ class #PrivateName {}
 #[test]
 fn test_collect_destructuring_top_level_vars() {
     let src = r#"
+const pair: [int, int] = [1, 2];
+const obj = { x: 1, y: 2 };
 const [a, b] = pair;
 let { x, y: z } = obj;
 "#;

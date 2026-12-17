@@ -6,21 +6,26 @@
 
 //! Pass 3 (expressions): bidirectional expression type synthesis and contextual checking.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use kyanos_ast::{
-    Argument, ArrayElement, AssignOp, BinaryOp, Expr, ExprKind, LiteralKind, MemberProperty,
-    PostfixUnaryOp, PrefixUnaryOp, SizeofTarget, Span, StructFieldInit, StructInstantiationExpr,
+    Argument, ArrayElement, AssignOp, BinaryOp, BindingTarget, Expr, ExprKind, LiteralKind,
+    MemberProperty, NodeId, ObjectMember, ObjectMethod, PostfixUnaryOp, PrefixUnaryOp,
+    PropertyName, ReturnType, SizeofTarget, Span, StructFieldInit, StructInstantiationExpr,
     TemplateStringPart,
 };
 
-use crate::check_stmt::Pass3Checker;
+use crate::check_stmt::{OwnerTypeInfo, Pass3Checker, ReturnMode};
 use crate::diagnostic;
 use crate::model::Resolution;
-use crate::resolve::{int_range, resolve_type_args_in_scope, substitute_type};
+use crate::resolve::{
+    eval_const_int_in_scope, int_range, resolve_type_args_in_scope, substitute_type, ConstEvalError,
+};
 use crate::subtype::{self, CastCheck};
-use crate::symbol::{BindingKind, SymbolId, SymbolKind};
-use crate::types::{FunctionTy, PrimitiveTy, Ty, TyId};
+use crate::symbol::{BindingKind, ScopeKind, Symbol, SymbolId, SymbolKind, Visibility};
+use crate::types::{
+    AnonFieldTy, AnonMethodTy, FnParamTy, FunctionTy, PrimitiveTy, Ty, TyId, TypePredicateTy,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LvalueError {
@@ -32,6 +37,13 @@ struct MemberAccessResult {
     resolved: subtype::ResolvedMember,
     recv_ty: Option<TyId>,
     is_super_or_static: bool,
+}
+
+enum MemberAccessOutcome {
+    Nominal(MemberAccessResult),
+    AnonField { idx: usize, ty: TyId },
+    AnonMethod { idx: usize, ty: TyId },
+    MapKey { val_ty: TyId },
 }
 
 impl<'a, 'ast> Pass3Checker<'a, 'ast> {
@@ -164,6 +176,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 self.record_node_type(expr.id, ty)
             }
             ExprKind::Array(elems) => self.check_array_literal(expr, elems, Some(expected)),
+            ExprKind::Object(members) => self.check_object_literal(expr, members, Some(expected)),
             ExprKind::Ternary {
                 condition,
                 then_expr,
@@ -304,6 +317,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 last
             }
             ExprKind::Array(elems) => self.check_array_literal(expr, elems, None),
+            ExprKind::Object(members) => self.check_object_literal(expr, members, None),
             ExprKind::StructInstantiation(si) => self.synth_struct_instantiation(expr, si),
             ExprKind::TemplateString(parts) => self.synth_template_string(parts),
             ExprKind::UnaryPrefix { op, target } => self.synth_unary_prefix(expr, *op, target),
@@ -375,8 +389,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 self.types.void()
             }
             // Phase 4-5 constructs: skip silently with `Ty::Error` so no false diagnostics appear.
-            ExprKind::Object(_)
-            | ExprKind::ArrowFunction(_)
+            ExprKind::ArrowFunction(_)
             | ExprKind::Switch { .. }
             | ExprKind::PredefinedTypeMember { .. }
             | ExprKind::Error => self.types.error(),
@@ -405,29 +418,47 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         };
 
         self.module.set_span_symbol(ident.span, sym_id);
+        self.resolve_value_symbol_ty(expr.id, sym_id, ident.span, ident.as_str(), true)
+    }
+
+    /// Resolves the value type of `sym_id`, rejecting type-only declarations used as value expressions.
+    fn resolve_value_symbol_ty(
+        &mut self,
+        node_id: NodeId,
+        sym_id: SymbolId,
+        span: Span,
+        name: &str,
+        record_resolution: bool,
+    ) -> TyId {
         let kind = self.symbols.get(sym_id).kind.clone();
         match kind {
             SymbolKind::EnumVariant { .. } => {
-                self.module
-                    .set_resolution(expr.id, Resolution::EnumVariant(sym_id));
+                if record_resolution {
+                    self.module
+                        .set_resolution(node_id, Resolution::EnumVariant(sym_id));
+                }
                 self.symbols
                     .get(sym_id)
                     .ty
                     .unwrap_or_else(|| self.types.error())
             }
             SymbolKind::Function { .. } => {
-                self.module
-                    .set_resolution(expr.id, Resolution::Symbol(sym_id));
-                self.ensure_fn_return_resolved(sym_id, expr.span);
+                if record_resolution {
+                    self.module
+                        .set_resolution(node_id, Resolution::Symbol(sym_id));
+                }
+                self.ensure_fn_return_resolved(sym_id, span);
                 self.symbols
                     .get(sym_id)
                     .ty
                     .unwrap_or_else(|| self.types.error())
             }
             SymbolKind::Variable { .. } | SymbolKind::ExternVar { .. } => {
-                self.module
-                    .set_resolution(expr.id, Resolution::Symbol(sym_id));
-                let ty = self.ensure_var_or_field_typed(sym_id, ident.span);
+                if record_resolution {
+                    self.module
+                        .set_resolution(node_id, Resolution::Symbol(sym_id));
+                }
+                let ty = self.ensure_var_or_field_typed(sym_id, span);
                 self.state.infer.resolve_shallow(self.types, ty)
             }
             SymbolKind::Struct { .. }
@@ -435,21 +466,22 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             | SymbolKind::Interface { .. }
             | SymbolKind::Enum { .. }
             | SymbolKind::TypeAlias { .. } => {
-                self.module
-                    .set_resolution(expr.id, Resolution::Symbol(sym_id));
+                if record_resolution {
+                    self.module
+                        .set_resolution(node_id, Resolution::Symbol(sym_id));
+                }
                 self.diagnostics.push(diagnostic::invalid_cast_or_operator(
                     self.file_id,
-                    expr.span,
-                    format!(
-                        "Type `{}` cannot be used as a value expression",
-                        ident.as_str()
-                    ),
+                    span,
+                    format!("Type `{}` cannot be used as a value expression", name),
                 ));
                 self.types.error()
             }
             _ => {
-                self.module
-                    .set_resolution(expr.id, Resolution::Symbol(sym_id));
+                if record_resolution {
+                    self.module
+                        .set_resolution(node_id, Resolution::Symbol(sym_id));
+                }
                 self.symbols
                     .get(sym_id)
                     .ty
@@ -555,10 +587,10 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                     }
                 }
             }
+            PrefixUnaryOp::Delete => self.synth_delete(expr, target),
             PrefixUnaryOp::Try
             | PrefixUnaryOp::Await
             | PrefixUnaryOp::Spawn
-            | PrefixUnaryOp::Delete
             | PrefixUnaryOp::Typeof => self.types.error(),
         }
     }
@@ -582,6 +614,28 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
     fn check_inc_dec_target(&mut self, span: Span, target: &'ast Expr, op_str: &str) -> TyId {
         let t = self.synth_expr(target);
         let mut_res = self.check_lvalue_mutable(target);
+        if self.is_map_entry_expr(target) {
+            match mut_res {
+                Err(LvalueError::Immutable(msg)) => {
+                    self.diagnostics.push(diagnostic::immutable_mutation(
+                        self.file_id,
+                        target.span,
+                        msg,
+                    ));
+                }
+                _ => {
+                    self.diagnostics.push(diagnostic::invalid_cast_or_operator(
+                        self.file_id,
+                        target.span,
+                        format!(
+                            "Cannot apply `{}` to a `Map` entry because reading yields `Option<V>`; unwrap the value and assign explicitly",
+                            op_str
+                        ),
+                    ));
+                }
+            }
+            return self.types.error();
+        }
         match mut_res {
             Ok(true) => {
                 self.check_target_setter_visibility(target);
@@ -945,6 +999,20 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         }
 
         if let Some(bin_op) = op.to_binary_op() {
+            if self.is_map_entry_expr(target) {
+                if matches!(mut_res, Ok(true) | Ok(false)) {
+                    self.diagnostics.push(diagnostic::invalid_cast_or_operator(
+                        self.file_id,
+                        target.span,
+                        format!(
+                            "Cannot apply `{}` to a `Map` entry because reading yields `Option<V>`; unwrap the value and assign explicitly",
+                            op.as_str()
+                        ),
+                    ));
+                }
+                self.synth_expr(value);
+                return self.types.error();
+            }
             match bin_op {
                 BinaryOp::Add => {
                     let lhs_res = self.state.infer.resolve_shallow(self.types, lhs_ty);
@@ -1057,64 +1125,103 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         self.state.infer.resolve_shallow(self.types, lhs_ty)
     }
 
-    /// Synthesizes the accepted value type for a write-position lvalue (supporting write-only setters).
+    /// Synthesizes the accepted value type for a write-position lvalue (supporting write-only setters and map keys).
     fn synth_lvalue_write_type(&mut self, target: &'ast Expr) -> TyId {
-        if let ExprKind::Member {
-            target: recv,
-            property,
-            is_optional: false,
-        } = &target.kind
-        {
-            let Some(access) = self.resolve_member_access(target, recv, property) else {
-                return self.record_node_type(target.id, self.types.error());
-            };
-            let resolved = access.resolved;
-            if let SymbolKind::Accessor {
-                setter: Some(setter_id),
-                ..
-            } = self.symbols.get(resolved.symbol).kind
-            {
-                let prop_name = member_prop_name(property);
-                self.check_symbol_visibility(
-                    setter_id,
-                    resolved.owner,
-                    prop_name,
-                    property.span(),
-                    access.recv_ty,
-                    access.is_super_or_static,
-                );
-                self.module
-                    .set_resolution(target.id, Resolution::Member(resolved.symbol));
-                let param_ty = self.symbols.get(setter_id).ty.and_then(|sig_id| {
-                    if let Ty::Function(f) = self.types.get(sig_id) {
-                        f.params.first().map(|p| p.ty)
+        let inner = unwrap_parens(target);
+        let ty = match &inner.kind {
+            ExprKind::Member {
+                target: recv,
+                property,
+                is_optional: false,
+            } => match self.resolve_member_access(inner, recv, property) {
+                Some(MemberAccessOutcome::Nominal(access)) => {
+                    if let SymbolKind::Accessor {
+                        setter: Some(setter_id),
+                        ..
+                    } = self.symbols.get(access.resolved.symbol).kind
+                    {
+                        let resolved = &access.resolved;
+                        let prop_name = member_prop_name(property);
+                        self.check_symbol_visibility(
+                            setter_id,
+                            resolved.owner,
+                            prop_name,
+                            property.span(),
+                            access.recv_ty,
+                            access.is_super_or_static,
+                        );
+                        self.module
+                            .set_resolution(inner.id, Resolution::Member(resolved.symbol));
+                        let param_ty = self.symbols.get(setter_id).ty.and_then(|sig_id| {
+                            if let Ty::Function(f) = self.types.get(sig_id) {
+                                f.params.first().map(|p| p.ty)
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(raw_ty) = param_ty {
+                            let sub_ty = subtype::substitute_owner_type_args(
+                                self.types,
+                                self.symbols,
+                                resolved.owner,
+                                &resolved.owner_type_args,
+                                raw_ty,
+                            );
+                            self.record_node_type(inner.id, sub_ty)
+                        } else {
+                            let m_ty = self.finish_member_synth(inner, property, access);
+                            self.record_node_type(inner.id, m_ty)
+                        }
                     } else {
-                        None
+                        let m_ty = self.finish_member_synth(inner, property, access);
+                        self.record_node_type(inner.id, m_ty)
                     }
-                });
-                if let Some(raw_ty) = param_ty {
-                    let sub_ty = subtype::substitute_owner_type_args(
-                        self.types,
-                        self.symbols,
-                        resolved.owner,
-                        &resolved.owner_type_args,
-                        raw_ty,
-                    );
-                    return self.record_node_type(target.id, sub_ty);
+                }
+                Some(MemberAccessOutcome::AnonField { idx, ty }) => {
+                    self.module
+                        .set_resolution(inner.id, Resolution::AnonField(idx));
+                    self.record_node_type(inner.id, ty)
+                }
+                Some(MemberAccessOutcome::AnonMethod { idx, ty }) => {
+                    self.module
+                        .set_resolution(inner.id, Resolution::AnonMethod(idx));
+                    self.record_node_type(inner.id, ty)
+                }
+                Some(MemberAccessOutcome::MapKey { val_ty }) => {
+                    self.module.set_resolution(inner.id, Resolution::MapKey);
+                    self.record_node_type(inner.id, val_ty)
+                }
+                None => self.record_node_type(inner.id, self.types.error()),
+            },
+            ExprKind::Index {
+                target: recv,
+                index,
+                is_optional: false,
+            } => {
+                let recv_raw = self.synth_expr(recv);
+                let recv_ty = self.state.infer.resolve_shallow(self.types, recv_raw);
+                let unwrapped = match self.types.get(recv_ty) {
+                    Ty::Reference { elem, .. } => *elem,
+                    _ => recv_ty,
+                };
+                if let Some((key_ty, val_ty)) = self
+                    .prelude
+                    .as_map(self.types, unwrapped)
+                    .or_else(|| self.prelude.as_readonly_map(self.types, unwrapped))
+                {
+                    self.check_expr(index, key_ty);
+                    self.record_node_type(inner.id, val_ty)
+                } else {
+                    let idx_res = self.synth_index_with_recv(inner, recv_ty, index);
+                    self.record_node_type(inner.id, idx_res)
                 }
             }
-            let ty = self.finish_member_synth(
-                target,
-                property,
-                MemberAccessResult {
-                    resolved,
-                    recv_ty: access.recv_ty,
-                    is_super_or_static: access.is_super_or_static,
-                },
-            );
-            return self.record_node_type(target.id, ty);
+            _ => self.synth_expr(inner),
+        };
+        if inner.id != target.id {
+            self.record_node_type(target.id, ty);
         }
-        self.synth_expr(target)
+        ty
     }
 
     /// Checks whether a pre-synthesized `expr` is a valid mutable assignment lvalue (`Ok(true)` if mutable).
@@ -1214,6 +1321,48 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 if self.types.is_error(recv_res) {
                     return Ok(true);
                 }
+                let (ref_is_const, inner_ty) = match self.types.get(recv_res) {
+                    Ty::Reference { is_const, elem } => (*is_const, *elem),
+                    _ => (false, recv_res),
+                };
+                match self.module.resolution(expr.id) {
+                    Some(Resolution::AnonField(idx)) => {
+                        if let Ty::AnonymousStruct { fields, .. } = self.types.get(inner_ty) {
+                            if let Some(field) = fields.get(idx) {
+                                if field.is_readonly {
+                                    return Err(LvalueError::Immutable(
+                                        "Cannot assign to a `readonly` anonymous struct field",
+                                    ));
+                                }
+                            }
+                        }
+                        if ref_is_const
+                            || matches!(
+                                self.types.get(recv_res),
+                                Ty::Pointer { is_const: true, .. }
+                            )
+                        {
+                            return Ok(false);
+                        }
+                        if matches!(self.types.get(recv_res), Ty::AnonymousStruct { .. }) {
+                            return self.check_lvalue_access(recv, false, addressable_only);
+                        }
+                        return Ok(true);
+                    }
+                    Some(Resolution::AnonMethod(_)) => return Err(LvalueError::NotAssignable),
+                    Some(Resolution::MapKey) => {
+                        if addressable_only {
+                            return Err(LvalueError::NotAssignable);
+                        }
+                        if self.prelude.as_readonly_map(self.types, inner_ty).is_some() {
+                            return Err(LvalueError::Immutable(
+                                "Cannot mutate entries of a `ReadonlyMap`",
+                            ));
+                        }
+                        return Ok(!ref_is_const);
+                    }
+                    _ => {}
+                }
                 let member_sym = match self.module.resolution(expr.id) {
                     Some(Resolution::Member(sym_id)) => sym_id,
                     Some(Resolution::EnumVariant(_)) => return Err(LvalueError::NotAssignable),
@@ -1287,8 +1436,14 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 {
                     return Ok(!ref_is_const);
                 }
-                if self.prelude.as_readonly_array(self.types, inner_ty).is_some()
-                    || self.prelude.as_readonly_span(self.types, inner_ty).is_some()
+                if self
+                    .prelude
+                    .as_readonly_array(self.types, inner_ty)
+                    .is_some()
+                    || self
+                        .prelude
+                        .as_readonly_span(self.types, inner_ty)
+                        .is_some()
                 {
                     return if addressable_only {
                         Ok(false)
@@ -1316,7 +1471,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 }
 
                 match self.types.get(inner_ty) {
-                    Ty::FixedArray { .. } => {
+                    Ty::FixedArray { .. } | Ty::Tuple(_) => {
                         if ref_is_const {
                             Ok(false)
                         } else {
@@ -1562,17 +1717,33 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         );
     }
 
-    /// Resolves and checks a member access `target.property` (static, enum, or instance).
+    /// Resolves and checks a member access `target.property` (static, enum, nominal, anonymous struct, or map key).
     fn synth_member(
         &mut self,
         expr: &'ast Expr,
         target: &'ast Expr,
         property: &MemberProperty,
     ) -> TyId {
-        let Some(access) = self.resolve_member_access(expr, target, property) else {
-            return self.types.error();
-        };
-        self.finish_member_synth(expr, property, access)
+        match self.resolve_member_access(expr, target, property) {
+            Some(MemberAccessOutcome::Nominal(access)) => {
+                self.finish_member_synth(expr, property, access)
+            }
+            Some(MemberAccessOutcome::AnonField { idx, ty }) => {
+                self.module
+                    .set_resolution(expr.id, Resolution::AnonField(idx));
+                ty
+            }
+            Some(MemberAccessOutcome::AnonMethod { idx, ty }) => {
+                self.module
+                    .set_resolution(expr.id, Resolution::AnonMethod(idx));
+                ty
+            }
+            Some(MemberAccessOutcome::MapKey { val_ty }) => {
+                self.module.set_resolution(expr.id, Resolution::MapKey);
+                self.prelude.option_ty(self.types, val_ty)
+            }
+            None => self.types.error(),
+        }
     }
 
     /// Records resolution and returns the instantiated member type from a pre-resolved member lookup.
@@ -1685,7 +1856,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         expr: &'ast Expr,
         target: &'ast Expr,
         property: &MemberProperty,
-    ) -> Option<MemberAccessResult> {
+    ) -> Option<MemberAccessOutcome> {
         let prop_name = member_prop_name(property);
 
         // `super.member`
@@ -1753,11 +1924,11 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                     true,
                 );
             }
-            return Some(MemberAccessResult {
+            return Some(MemberAccessOutcome::Nominal(MemberAccessResult {
                 resolved: found,
                 recv_ty: None,
                 is_super_or_static: true,
-            });
+            }));
         }
 
         // Static / Enum variant access `TypeName.member`.
@@ -1822,21 +1993,46 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                             true,
                         );
                     }
-                    return Some(MemberAccessResult {
+                    return Some(MemberAccessOutcome::Nominal(MemberAccessResult {
                         resolved: found,
                         recv_ty: None,
                         is_super_or_static: true,
-                    });
+                    }));
                 }
             }
         }
 
-        // Instance member access `expr.member`.
+        // Instance member access `expr.member` (including anonymous structs and `Map<string, V>` dot keys).
         let recv_raw = self.synth_expr(target);
         let recv_ty = self.state.infer.resolve_shallow(self.types, recv_raw);
         if self.types.is_error(recv_ty) {
             return None;
         }
+        let unwrapped = match self.types.get(recv_ty) {
+            Ty::Reference { elem, .. } => *elem,
+            _ => recv_ty,
+        };
+
+        if matches!(property, MemberProperty::Ident(_)) {
+            if let Ty::AnonymousStruct { fields, methods } = self.types.get(unwrapped).clone() {
+                if let Some((idx, field)) =
+                    fields.iter().enumerate().find(|(_, f)| f.name == prop_name)
+                {
+                    return Some(MemberAccessOutcome::AnonField { idx, ty: field.ty });
+                }
+                if let Some((idx, method)) = methods
+                    .iter()
+                    .enumerate()
+                    .find(|(_, m)| m.name == prop_name)
+                {
+                    return Some(MemberAccessOutcome::AnonMethod {
+                        idx,
+                        ty: method.sig,
+                    });
+                }
+            }
+        }
+
         let Some(found) = subtype::lookup_instance_member(
             self.types,
             self.symbols,
@@ -1844,6 +2040,29 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             recv_ty,
             prop_name,
         ) else {
+            if matches!(property, MemberProperty::Ident(_)) {
+                if let Some((key_ty, val_ty)) = self
+                    .prelude
+                    .as_map(self.types, unwrapped)
+                    .or_else(|| self.prelude.as_readonly_map(self.types, unwrapped))
+                {
+                    let resolved_key = self.state.infer.resolve_shallow(self.types, key_ty);
+                    if resolved_key == self.types.string() {
+                        return Some(MemberAccessOutcome::MapKey { val_ty });
+                    }
+                    let ty_str = self.types.format_ty(recv_ty, self.symbols);
+                    self.diagnostics.push(
+                        diagnostic::undefined_member(
+                            self.file_id,
+                            property.span(),
+                            &ty_str,
+                            prop_name,
+                        )
+                        .with_note("Dot notation is only supported on `Map<string, V>` and `ReadonlyMap<string, V>`; use bracket indexing `map[key]` instead."),
+                    );
+                    return None;
+                }
+            }
             let ty_str = self.types.format_ty(recv_ty, self.symbols);
             self.diagnostics.push(diagnostic::undefined_member(
                 self.file_id,
@@ -1879,11 +2098,11 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 false,
             );
         }
-        Some(MemberAccessResult {
+        Some(MemberAccessOutcome::Nominal(MemberAccessResult {
             resolved: found,
             recv_ty: Some(recv_ty),
             is_super_or_static: false,
-        })
+        }))
     }
 
     /// Checks whether `member_sym` is accessible from the current context and emits `E1005` on violation.
@@ -1982,7 +2201,16 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
     fn synth_index(&mut self, expr: &'ast Expr, target: &'ast Expr, index: &'ast Expr) -> TyId {
         let recv_raw = self.synth_expr(target);
         let recv_ty = self.state.infer.resolve_shallow(self.types, recv_raw);
+        self.synth_index_with_recv(expr, recv_ty, index)
+    }
 
+    /// Type-checks an index expression given a pre-synthesized receiver type `recv_ty`.
+    fn synth_index_with_recv(
+        &mut self,
+        expr: &'ast Expr,
+        recv_ty: TyId,
+        index: &'ast Expr,
+    ) -> TyId {
         if self.types.is_error(recv_ty) {
             self.synth_expr(index);
             return self.types.error();
@@ -2035,6 +2263,56 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                     "array index",
                 );
                 elem
+            }
+            Ty::Tuple(elems) => {
+                let idx_ty = self.synth_expr(index);
+                self.state.infer.require_integer(
+                    self.types,
+                    self.symbols,
+                    self.diagnostics,
+                    self.file_id,
+                    idx_ty,
+                    index.span,
+                    "tuple index",
+                );
+                match self.eval_const_int_local(index) {
+                    Ok(idx_val) => {
+                        if idx_val < 0 || (idx_val as usize) >= elems.len() {
+                            self.diagnostics.push(diagnostic::invalid_cast_or_operator(
+                                self.file_id,
+                                index.span,
+                                format!(
+                                    "Tuple index {} is out of bounds for tuple of length {}",
+                                    idx_val,
+                                    elems.len()
+                                ),
+                            ));
+                            self.types.error()
+                        } else {
+                            elems[idx_val as usize]
+                        }
+                    }
+                    Err(
+                        ConstEvalError::DivByZero
+                        | ConstEvalError::Overflow
+                        | ConstEvalError::Cycle,
+                    ) => {
+                        self.diagnostics.push(diagnostic::invalid_cast_or_operator(
+                            self.file_id,
+                            index.span,
+                            "Invalid compile-time constant expression for tuple index",
+                        ));
+                        self.types.error()
+                    }
+                    Err(ConstEvalError::NonConstant) => {
+                        self.diagnostics.push(diagnostic::invalid_cast_or_operator(
+                            self.file_id,
+                            index.span,
+                            "Tuple index must be a compile-time constant non-negative integer",
+                        ));
+                        self.types.error()
+                    }
+                }
             }
             Ty::Primitive(PrimitiveTy::String) => {
                 let idx_ty = self.synth_expr(index);
@@ -2760,15 +3038,16 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                                     | SymbolKind::Interface { .. }
                                     | SymbolKind::Enum { .. }
                                     | SymbolKind::TypeAlias { .. } => {
-                                        self.diagnostics
-                                            .push(diagnostic::invalid_cast_or_operator(
-                                            self.file_id,
-                                            name.span,
-                                            format!(
+                                        self.diagnostics.push(
+                                            diagnostic::invalid_cast_or_operator(
+                                                self.file_id,
+                                                name.span,
+                                                format!(
                                                 "Type `{}` cannot be used as a value expression",
                                                 f_name
                                             ),
-                                        ));
+                                            ),
+                                        );
                                     }
                                     SymbolKind::Function { .. } => {
                                         self.ensure_fn_return_resolved(local_sym, name.span);
@@ -2871,11 +3150,11 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         self.types.string()
     }
 
-    /// Type-checks an array literal `[e1, e2, ...]` with optional expected `Array<T>`, `ReadonlyArray<T>`, or `T[N]` context.
+    /// Type-checks an array or tuple literal `[e1, e2, ...]` with optional expected `Array<T>`, `ReadonlyArray<T>`, `T[N]`, or `[T, U, ...]` context.
     ///
-    /// When `expected` is `Array<T>`, `ReadonlyArray<T>`, or `T[N]`, element types are checked contextually (along with
-    /// fixed-length validation when no spread is present). Unannotated empty literals `[]` emit `E2008`.
-    /// Otherwise, elements and spread arrays are synthesized and unified via a common user-defined base
+    /// When `expected` is `Array<T>`, `ReadonlyArray<T>`, `T[N]`, or a tuple type, element types are checked contextually
+    /// (with static-length spread validation for `T[N]` and tuples). Unannotated empty literals `[]` emit `E2008`.
+    /// Otherwise, elements and spread sources are synthesized and unified via a common user-defined base
     /// class or unification into `Array<T>`, then checked against any remaining `expected` type.
     fn check_array_literal(
         &mut self,
@@ -2931,24 +3210,10 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 len,
             } = self.types.get(exp_ty).clone()
             {
-                let has_spread = elems.iter().any(|e| e.is_spread);
-                if !has_spread && elems.len() as u64 != len {
-                    let exp_str = self.types.format_ty(exp_ty, self.symbols);
-                    self.diagnostics.push(diagnostic::type_mismatch(
-                        self.file_id,
-                        expr.span,
-                        &exp_str,
-                        &format!("array literal of length {}", elems.len()),
-                    ));
-                }
-                for el in elems {
-                    if el.is_spread {
-                        self.synth_expr(&el.expr);
-                    } else {
-                        self.check_expr(&el.expr, exp_elem);
-                    }
-                }
-                return self.record_node_type(expr.id, exp_ty);
+                return self.check_fixed_array_literal(expr, elems, exp_ty, exp_elem, len);
+            }
+            if let Ty::Tuple(exp_elems) = self.types.get(exp_ty).clone() {
+                return self.check_tuple_literal(expr, elems, exp_ty, &exp_elems);
             }
         }
 
@@ -2988,29 +3253,10 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             };
 
             let cur = self.state.infer.resolve_shallow(self.types, el_ty);
-            unified_elem = match unified_elem {
-                None => Some(cur),
-                Some(prev) => {
-                    let prev_res = self.state.infer.resolve_shallow(self.types, prev);
-                    if self.types.is_error(prev_res) || self.types.is_error(cur) {
-                        Some(self.types.error())
-                    } else if prev_res == self.types.never() {
-                        Some(cur)
-                    } else if cur == self.types.never() {
-                        Some(prev_res)
-                    } else if let Some(common) = subtype::common_class_base(
-                        self.types,
-                        self.symbols,
-                        self.prelude,
-                        prev_res,
-                        cur,
-                    ) {
-                        Some(common)
-                    } else {
-                        Some(self.unify_resolved_pair(el.span, prev_res, cur))
-                    }
-                }
-            };
+            unified_elem = Some(match unified_elem {
+                None => cur,
+                Some(prev) => self.unify_collection_elem(el.span, prev, cur),
+            });
         }
 
         let elem_ty = unified_elem.unwrap_or_else(|| self.types.error());
@@ -3035,6 +3281,231 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             );
         }
         out_ty
+    }
+
+    /// Contextually checks a fixed-size array literal `T[N]` including static-length spreads.
+    fn check_fixed_array_literal(
+        &mut self,
+        expr: &'ast Expr,
+        elems: &'ast [ArrayElement],
+        exp_ty: TyId,
+        exp_elem: TyId,
+        len: u64,
+    ) -> TyId {
+        let mut total_len: u64 = 0;
+        let mut had_invalid_spread = false;
+
+        // Expand normal elements and static-length spreads (`T[M]` or tuples) while rejecting dynamic spreads.
+        for el in elems {
+            if el.is_spread {
+                let raw = self.synth_expr(&el.expr);
+                let res = self.state.infer.resolve_shallow(self.types, raw);
+                let inner = match self.types.get(res) {
+                    Ty::Reference { elem, .. } => *elem,
+                    _ => res,
+                };
+                match self.types.get(inner).clone() {
+                    Ty::FixedArray {
+                        elem: sp_elem,
+                        len: sp_len,
+                    } => {
+                        self.state.infer.check_assignable(
+                            self.types,
+                            self.symbols,
+                            self.prelude,
+                            self.diagnostics,
+                            self.file_id,
+                            self.options.pointer_width,
+                            sp_elem,
+                            exp_elem,
+                            el.span,
+                        );
+                        total_len = total_len.saturating_add(sp_len);
+                    }
+                    Ty::Tuple(sp_elems) => {
+                        for sp_ty in sp_elems {
+                            self.state.infer.check_assignable(
+                                self.types,
+                                self.symbols,
+                                self.prelude,
+                                self.diagnostics,
+                                self.file_id,
+                                self.options.pointer_width,
+                                sp_ty,
+                                exp_elem,
+                                el.span,
+                            );
+                            total_len = total_len.saturating_add(1);
+                        }
+                    }
+                    Ty::Error => {
+                        had_invalid_spread = true;
+                    }
+                    _ => {
+                        had_invalid_spread = true;
+                        let found = self.types.format_ty(res, self.symbols);
+                        self.diagnostics.push(diagnostic::invalid_cast_or_operator(
+                            self.file_id,
+                            el.span,
+                            format!(
+                                "Spread in a fixed-size array literal requires a fixed-size array or tuple, found `{}`",
+                                found
+                            ),
+                        ));
+                    }
+                }
+            } else {
+                self.check_expr(&el.expr, exp_elem);
+                total_len = total_len.saturating_add(1);
+            }
+        }
+
+        if !had_invalid_spread && total_len != len {
+            let exp_str = self.types.format_ty(exp_ty, self.symbols);
+            self.diagnostics.push(diagnostic::type_mismatch(
+                self.file_id,
+                expr.span,
+                &exp_str,
+                &format!("array literal of length {}", total_len),
+            ));
+        }
+        self.record_node_type(expr.id, exp_ty)
+    }
+
+    /// Contextually checks a tuple literal `[e1, e2, ...]` against `exp_elems`, expanding static-length spreads.
+    fn check_tuple_literal(
+        &mut self,
+        expr: &'ast Expr,
+        elems: &'ast [ArrayElement],
+        exp_ty: TyId,
+        exp_elems: &[TyId],
+    ) -> TyId {
+        let mut slot: u64 = 0;
+        let mut had_invalid_spread = false;
+
+        // Check each element and static-length spread (`Tuple` / `FixedArray`) against positional tuple slot types.
+        for el in elems {
+            if el.is_spread {
+                let raw = self.synth_expr(&el.expr);
+                let res = self.state.infer.resolve_shallow(self.types, raw);
+                let inner = match self.types.get(res) {
+                    Ty::Reference { elem, .. } => *elem,
+                    _ => res,
+                };
+                match self.types.get(inner).clone() {
+                    Ty::Tuple(sp_elems) => {
+                        for sp_ty in sp_elems {
+                            if let Some(&target_ty) = exp_elems.get(slot as usize) {
+                                self.state.infer.check_assignable(
+                                    self.types,
+                                    self.symbols,
+                                    self.prelude,
+                                    self.diagnostics,
+                                    self.file_id,
+                                    self.options.pointer_width,
+                                    sp_ty,
+                                    target_ty,
+                                    el.span,
+                                );
+                            }
+                            slot = slot.saturating_add(1);
+                        }
+                    }
+                    Ty::FixedArray {
+                        elem: sp_elem,
+                        len: sp_len,
+                    } => {
+                        let remaining = (exp_elems.len() as u64).saturating_sub(slot);
+                        let check_count = sp_len.min(remaining);
+                        for offset in 0..check_count {
+                            let target_ty = exp_elems[(slot + offset) as usize];
+                            self.state.infer.check_assignable(
+                                self.types,
+                                self.symbols,
+                                self.prelude,
+                                self.diagnostics,
+                                self.file_id,
+                                self.options.pointer_width,
+                                sp_elem,
+                                target_ty,
+                                el.span,
+                            );
+                        }
+                        slot = slot.saturating_add(sp_len);
+                    }
+                    Ty::Error => {
+                        had_invalid_spread = true;
+                    }
+                    _ => {
+                        had_invalid_spread = true;
+                        let found = self.types.format_ty(res, self.symbols);
+                        self.diagnostics.push(diagnostic::invalid_cast_or_operator(
+                            self.file_id,
+                            el.span,
+                            format!(
+                                "Spread in a tuple literal requires a tuple or fixed-size array, found `{}`",
+                                found
+                            ),
+                        ));
+                    }
+                }
+            } else {
+                if let Some(&target_ty) = exp_elems.get(slot as usize) {
+                    self.check_expr(&el.expr, target_ty);
+                } else {
+                    self.synth_expr(&el.expr);
+                }
+                slot = slot.saturating_add(1);
+            }
+        }
+
+        if !had_invalid_spread && slot != exp_elems.len() as u64 {
+            let exp_str = self.types.format_ty(exp_ty, self.symbols);
+            self.diagnostics.push(diagnostic::type_mismatch(
+                self.file_id,
+                expr.span,
+                &exp_str,
+                &format!("tuple literal of length {}", slot),
+            ));
+        }
+        self.record_node_type(expr.id, exp_ty)
+    }
+
+    /// Unifies two candidate element or dictionary key/value types without implicit `Object` boxing.
+    fn unify_collection_elem(&mut self, span: Span, prev: TyId, cur: TyId) -> TyId {
+        let prev_res = self.state.infer.resolve_shallow(self.types, prev);
+        let cur_res = self.state.infer.resolve_shallow(self.types, cur);
+        if self.types.is_error(prev_res) || self.types.is_error(cur_res) {
+            return self.types.error();
+        }
+        if prev_res == self.types.never() {
+            return cur_res;
+        }
+        if cur_res == self.types.never() {
+            return prev_res;
+        }
+        if let Some(common) =
+            subtype::common_class_base(self.types, self.symbols, self.prelude, prev_res, cur_res)
+        {
+            return common;
+        }
+        self.unify_resolved_pair(span, prev_res, cur_res)
+    }
+
+    /// Evaluates a compile-time constant integer expression in the active scope.
+    fn eval_const_int_local(&self, expr: &Expr) -> Result<i128, ConstEvalError> {
+        let mut cache = HashMap::new();
+        let mut stack = Vec::new();
+        eval_const_int_in_scope(
+            self.symbols,
+            self.state.current_scope,
+            self.const_exprs,
+            Some(&self.local_const_exprs),
+            &mut cache,
+            &mut stack,
+            expr,
+            0,
+        )
     }
 
     /// Extracts the element type of an array or span spread operand, or `None` if not spreadable.
@@ -3224,6 +3695,975 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 _ => false,
             },
             _ => false,
+        }
+    }
+
+    /// Returns `true` if `target` refers to a `Map` / `ReadonlyMap` entry via bracket indexing or dot key access.
+    fn is_map_entry_expr(&self, target: &Expr) -> bool {
+        let inner = unwrap_parens(target);
+        match &inner.kind {
+            ExprKind::Member { .. } => {
+                matches!(self.module.resolution(inner.id), Some(Resolution::MapKey))
+            }
+            ExprKind::Index {
+                target: recv,
+                is_optional: false,
+                ..
+            } => {
+                let Some(recv_ty) = self.module.node_type(recv.id) else {
+                    return false;
+                };
+                let resolved = self
+                    .state
+                    .infer
+                    .resolve_shallow_readonly(self.types, recv_ty);
+                let unwrapped = match self.types.get(resolved) {
+                    Ty::Reference { elem, .. } => *elem,
+                    _ => resolved,
+                };
+                self.prelude.as_map(self.types, unwrapped).is_some()
+                    || self
+                        .prelude
+                        .as_readonly_map(self.types, unwrapped)
+                        .is_some()
+            }
+            _ => false,
+        }
+    }
+
+    /// Type-checks `delete target` on `Map` entries (`delete map.key` / `delete map[k]`), returning `bool`.
+    fn synth_delete(&mut self, _expr: &'ast Expr, target: &'ast Expr) -> TyId {
+        let inner = unwrap_parens(target);
+        match &inner.kind {
+            ExprKind::Index {
+                target: recv,
+                index,
+                is_optional: false,
+            } => {
+                let recv_raw = self.synth_expr(recv);
+                let recv_ty = self.state.infer.resolve_shallow(self.types, recv_raw);
+                if self.types.is_error(recv_ty) {
+                    self.synth_expr(index);
+                    self.record_node_type(inner.id, self.types.error());
+                    return self.types.error();
+                }
+                let (ref_is_const, unwrapped) = match self.types.get(recv_ty) {
+                    Ty::Reference { is_const, elem } => (*is_const, *elem),
+                    _ => (false, recv_ty),
+                };
+                if let Some((key_ty, val_ty)) = self.prelude.as_map(self.types, unwrapped) {
+                    self.check_expr(index, key_ty);
+                    let entry_ty = self.prelude.option_ty(self.types, val_ty);
+                    self.record_node_type(inner.id, entry_ty);
+                    if ref_is_const {
+                        self.diagnostics.push(diagnostic::immutable_mutation(
+                            self.file_id,
+                            inner.span,
+                            "Cannot delete entries through an immutable `&const` reference",
+                        ));
+                    }
+                    self.types.bool()
+                } else if let Some((key_ty, val_ty)) =
+                    self.prelude.as_readonly_map(self.types, unwrapped)
+                {
+                    self.check_expr(index, key_ty);
+                    let entry_ty = self.prelude.option_ty(self.types, val_ty);
+                    self.record_node_type(inner.id, entry_ty);
+                    self.diagnostics.push(diagnostic::immutable_mutation(
+                        self.file_id,
+                        inner.span,
+                        "Cannot delete entries from an immutable `ReadonlyMap`",
+                    ));
+                    self.types.bool()
+                } else {
+                    self.synth_expr(index);
+                    self.record_node_type(inner.id, self.types.error());
+                    self.diagnostics.push(diagnostic::invalid_cast_or_operator(
+                        self.file_id,
+                        inner.span,
+                        "`delete` operator can only be applied to `Map` entries",
+                    ));
+                    self.types.error()
+                }
+            }
+            ExprKind::Member {
+                target: recv,
+                property,
+                is_optional: false,
+            } => {
+                let member_ty = self.synth_member(inner, recv, property);
+                self.record_node_type(inner.id, member_ty);
+                if self.types.is_error(member_ty) {
+                    return self.types.error();
+                }
+                let recv_raw = self
+                    .module
+                    .node_type(recv.id)
+                    .unwrap_or_else(|| self.types.error());
+                let recv_ty = self.state.infer.resolve_shallow(self.types, recv_raw);
+                let (ref_is_const, unwrapped) = match self.types.get(recv_ty) {
+                    Ty::Reference { is_const, elem } => (*is_const, *elem),
+                    _ => (false, recv_ty),
+                };
+                match self.module.resolution(inner.id) {
+                    Some(Resolution::MapKey) => {
+                        if self
+                            .prelude
+                            .as_readonly_map(self.types, unwrapped)
+                            .is_some()
+                        {
+                            self.diagnostics.push(diagnostic::immutable_mutation(
+                                self.file_id,
+                                inner.span,
+                                "Cannot delete entries from an immutable `ReadonlyMap`",
+                            ));
+                        } else if ref_is_const {
+                            self.diagnostics.push(diagnostic::immutable_mutation(
+                                self.file_id,
+                                inner.span,
+                                "Cannot delete entries through an immutable `&const` reference",
+                            ));
+                        }
+                        self.types.bool()
+                    }
+                    Some(Resolution::Member(_))
+                        if self.prelude.as_map(self.types, unwrapped).is_some()
+                            || self
+                                .prelude
+                                .as_readonly_map(self.types, unwrapped)
+                                .is_some() =>
+                    {
+                        let prop_name = member_prop_name(property);
+                        self.diagnostics.push(
+                            diagnostic::invalid_cast_or_operator(
+                                self.file_id,
+                                inner.span,
+                                format!(
+                                    "Cannot delete built-in Map member `{}`; use bracket notation `delete map[\"{}\"]` instead",
+                                    prop_name, prop_name
+                                ),
+                            ),
+                        );
+                        self.types.error()
+                    }
+                    _ => {
+                        self.diagnostics.push(diagnostic::invalid_cast_or_operator(
+                            self.file_id,
+                            inner.span,
+                            "`delete` operator can only be applied to `Map` entries",
+                        ));
+                        self.types.error()
+                    }
+                }
+            }
+            _ => {
+                self.synth_expr(target);
+                self.diagnostics.push(diagnostic::invalid_cast_or_operator(
+                    self.file_id,
+                    target.span,
+                    "`delete` operator requires a `Map` property or index target",
+                ));
+                self.types.error()
+            }
+        }
+    }
+
+    /// Classifies and type-checks an object literal `{ ... }` as either an anonymous struct or a `Map<K, V>`.
+    fn check_object_literal(
+        &mut self,
+        expr: &'ast Expr,
+        members: &'ast [ObjectMember],
+        expected: Option<TyId>,
+    ) -> TyId {
+        if members.is_empty() {
+            if let Some(exp_ty) = expected {
+                let resolved_exp = self.state.infer.resolve_shallow(self.types, exp_ty);
+                if self.prelude.as_map(self.types, resolved_exp).is_some()
+                    || self
+                        .prelude
+                        .as_readonly_map(self.types, resolved_exp)
+                        .is_some()
+                {
+                    return self.record_node_type(expr.id, resolved_exp);
+                }
+            }
+            let empty_anon = self.types.intern_anonymous_struct(Vec::new(), Vec::new());
+            let recorded = self.record_node_type(expr.id, empty_anon);
+            if let Some(exp_ty) = expected {
+                self.state.infer.check_assignable(
+                    self.types,
+                    self.symbols,
+                    self.prelude,
+                    self.diagnostics,
+                    self.file_id,
+                    self.options.pointer_width,
+                    recorded,
+                    exp_ty,
+                    expr.span,
+                );
+            }
+            return recorded;
+        }
+
+        let mut has_struct = false;
+        let mut has_dict = false;
+        let mut has_spread_error = false;
+        let mut pre_spreads: HashMap<usize, TyId> = HashMap::new();
+
+        // Classify object literal members once without double-evaluating spread operands:
+        // identifier/shorthand/method/AnonStruct-spread -> anonymous struct;
+        // string/numeric/computed/Map-spread -> dictionary (`Map<K, V>`).
+        for (idx, member) in members.iter().enumerate() {
+            match member {
+                ObjectMember::Property {
+                    name: PropertyName::Ident(_),
+                    ..
+                }
+                | ObjectMember::Shorthand { .. }
+                | ObjectMember::Method(_) => {
+                    has_struct = true;
+                }
+                ObjectMember::Property {
+                    name:
+                        PropertyName::String(_) | PropertyName::Numeric(_) | PropertyName::Computed(_),
+                    ..
+                } => {
+                    has_dict = true;
+                }
+                ObjectMember::Spread {
+                    expr: sp_expr,
+                    span,
+                } => {
+                    let raw = self.synth_expr(sp_expr);
+                    let res = self.state.infer.resolve_shallow(self.types, raw);
+                    let unwrapped = match self.types.get(res) {
+                        Ty::Reference { elem, .. } => *elem,
+                        _ => res,
+                    };
+                    pre_spreads.insert(idx, unwrapped);
+                    if self.types.is_error(unwrapped) {
+                        has_spread_error = true;
+                    } else if matches!(self.types.get(unwrapped), Ty::AnonymousStruct { .. }) {
+                        has_struct = true;
+                    } else if self.prelude.as_map(self.types, unwrapped).is_some()
+                        || self
+                            .prelude
+                            .as_readonly_map(self.types, unwrapped)
+                            .is_some()
+                    {
+                        has_dict = true;
+                    } else {
+                        has_spread_error = true;
+                        let found = self.types.format_ty(res, self.symbols);
+                        self.diagnostics.push(diagnostic::invalid_cast_or_operator(
+                            self.file_id,
+                            *span,
+                            format!(
+                                "Spread target in object literal must be an anonymous struct or `Map`, found `{}`",
+                                found
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+
+        if has_struct && has_dict {
+            for (idx, member) in members.iter().enumerate() {
+                if !pre_spreads.contains_key(&idx) {
+                    self.synth_unclassified_object_member(member);
+                }
+            }
+            self.diagnostics.push(diagnostic::invalid_cast_or_operator(
+                self.file_id,
+                expr.span,
+                "Cannot mix anonymous struct members and dictionary keys/spreads in the same object literal",
+            ));
+            return self.record_node_type(expr.id, self.types.error());
+        }
+
+        if has_dict {
+            return self.check_dict_literal(
+                expr,
+                members,
+                &pre_spreads,
+                expected,
+                has_spread_error,
+            );
+        }
+        if has_struct {
+            return self.check_anon_struct_literal(
+                expr,
+                members,
+                &pre_spreads,
+                expected,
+                has_spread_error,
+            );
+        }
+
+        self.record_node_type(expr.id, self.types.error())
+    }
+
+    /// Synthesizes child expressions of an unclassified object member during error recovery.
+    fn synth_unclassified_object_member(&mut self, member: &'ast ObjectMember) {
+        match member {
+            ObjectMember::Property { name, value, .. } => {
+                if let PropertyName::Computed(k_expr) = name {
+                    self.synth_expr(k_expr);
+                }
+                self.synth_expr(value);
+            }
+            ObjectMember::Spread { expr, .. } => {
+                self.synth_expr(expr);
+            }
+            ObjectMember::Shorthand { .. } | ObjectMember::Method(_) => {}
+        }
+    }
+
+    /// Looks up the expected field type for `name` when contextually checking an anonymous struct literal.
+    fn expected_anon_field_ty(&mut self, expected: Option<TyId>, name: &str) -> Option<TyId> {
+        let exp_ty = expected?;
+        let resolved = self.state.infer.resolve_shallow(self.types, exp_ty);
+        if let Ty::AnonymousStruct { fields, .. } = self.types.get(resolved) {
+            return fields.iter().find(|f| f.name == name).map(|f| f.ty);
+        }
+        if let Ty::Named { symbol, .. } = self.types.get(resolved) {
+            if matches!(self.symbols.get(*symbol).kind, SymbolKind::Interface { .. }) {
+                if let Some(member) = subtype::lookup_instance_member(
+                    self.types,
+                    self.symbols,
+                    self.prelude,
+                    resolved,
+                    name,
+                ) {
+                    if matches!(
+                        self.symbols.get(member.symbol).kind,
+                        SymbolKind::Field { .. } | SymbolKind::Accessor { .. }
+                    ) {
+                        return Some(member.ty);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Type-checks an anonymous struct literal `{ x: 1, ...base, method() {} }`.
+    fn check_anon_struct_literal(
+        &mut self,
+        expr: &'ast Expr,
+        members: &'ast [ObjectMember],
+        pre_spreads: &HashMap<usize, TyId>,
+        expected: Option<TyId>,
+        had_spread_error: bool,
+    ) -> TyId {
+        let mut fields_map: HashMap<String, AnonFieldTy> = HashMap::new();
+        let mut methods_map: HashMap<String, AnonMethodTy> = HashMap::new();
+        let mut direct_keys: HashMap<String, Span> = HashMap::new();
+        let mut method_entries: Vec<(usize, &'ast ObjectMethod)> = Vec::new();
+
+        // Pass A: process spreads, identifier properties, and shorthands first so `this` has field types.
+        for (idx, member) in members.iter().enumerate() {
+            let has_trailing_spread = members[idx + 1..]
+                .iter()
+                .any(|m| matches!(m, ObjectMember::Spread { .. }));
+            match member {
+                ObjectMember::Spread { .. } => {
+                    let Some(&sp_ty) = pre_spreads.get(&idx) else {
+                        continue;
+                    };
+                    if let Ty::AnonymousStruct { fields, methods } = self.types.get(sp_ty).clone() {
+                        for f in fields {
+                            methods_map.remove(&f.name);
+                            fields_map.insert(f.name.clone(), f);
+                        }
+                        for m in methods {
+                            fields_map.remove(&m.name);
+                            methods_map.insert(m.name.clone(), m);
+                        }
+                    }
+                }
+                ObjectMember::Property {
+                    name: PropertyName::Ident(id),
+                    value,
+                    ..
+                } => {
+                    let key = id.as_str().to_string();
+                    if let Some(&prev_span) = direct_keys.get(&key) {
+                        self.diagnostics.push(diagnostic::duplicate_definition(
+                            self.file_id,
+                            id.span,
+                            &key,
+                            self.file_id,
+                            prev_span,
+                        ));
+                    } else {
+                        direct_keys.insert(key.clone(), id.span);
+                    }
+
+                    let exp_field = if !has_trailing_spread {
+                        self.expected_anon_field_ty(expected, &key)
+                    } else {
+                        None
+                    };
+                    let raw_val_ty = if let Some(ft) = exp_field {
+                        self.check_expr(value, ft)
+                    } else {
+                        self.synth_expr(value)
+                    };
+                    let val_ty = if raw_val_ty == self.types.void() {
+                        self.diagnostics.push(diagnostic::type_mismatch(
+                            self.file_id,
+                            value.span,
+                            "non-void value",
+                            "void",
+                        ));
+                        self.types.error()
+                    } else {
+                        raw_val_ty
+                    };
+
+                    methods_map.remove(&key);
+                    fields_map.insert(
+                        key.clone(),
+                        AnonFieldTy {
+                            name: key,
+                            ty: val_ty,
+                            is_readonly: false,
+                            is_optional: false,
+                        },
+                    );
+                }
+                ObjectMember::Shorthand { name, .. } => {
+                    let key = name.as_str().to_string();
+                    if let Some(&prev_span) = direct_keys.get(&key) {
+                        self.diagnostics.push(diagnostic::duplicate_definition(
+                            self.file_id,
+                            name.span,
+                            &key,
+                            self.file_id,
+                            prev_span,
+                        ));
+                    } else {
+                        direct_keys.insert(key.clone(), name.span);
+                    }
+
+                    let val_ty = if let Some(err_ty) =
+                        self.check_forbidden_default_param_ident(name)
+                    {
+                        err_ty
+                    } else if let Some(sym_id) = self.symbols.lookup(self.state.current_scope, &key)
+                    {
+                        self.module.set_span_symbol(name.span, sym_id);
+                        self.resolve_value_symbol_ty(NodeId::DUMMY, sym_id, name.span, &key, false)
+                    } else {
+                        self.diagnostics.push(diagnostic::undefined_symbol(
+                            self.file_id,
+                            name.span,
+                            &key,
+                        ));
+                        self.types.error()
+                    };
+
+                    if !has_trailing_spread {
+                        if let Some(ft) = self.expected_anon_field_ty(expected, &key) {
+                            self.state.infer.check_assignable(
+                                self.types,
+                                self.symbols,
+                                self.prelude,
+                                self.diagnostics,
+                                self.file_id,
+                                self.options.pointer_width,
+                                val_ty,
+                                ft,
+                                name.span,
+                            );
+                        }
+                    }
+
+                    methods_map.remove(&key);
+                    fields_map.insert(
+                        key.clone(),
+                        AnonFieldTy {
+                            name: key,
+                            ty: val_ty,
+                            is_readonly: false,
+                            is_optional: false,
+                        },
+                    );
+                }
+                ObjectMember::Method(method) => {
+                    let key = method.name.as_str().to_string();
+                    if let Some(&prev_span) = direct_keys.get(&key) {
+                        self.diagnostics.push(diagnostic::duplicate_definition(
+                            self.file_id,
+                            method.name.span,
+                            &key,
+                            self.file_id,
+                            prev_span,
+                        ));
+                    } else {
+                        direct_keys.insert(key, method.name.span);
+                    }
+                    method_entries.push((idx, method));
+                }
+                _ => {}
+            }
+        }
+
+        // Pass B: type-check object literal methods with `this` typed as the preliminary anonymous struct.
+        if !method_entries.is_empty() {
+            let prelim_fields: Vec<AnonFieldTy> = fields_map.values().cloned().collect();
+            let prelim_methods: Vec<AnonMethodTy> = methods_map.values().cloned().collect();
+            let prelim_self_ty = self
+                .types
+                .intern_anonymous_struct(prelim_fields, prelim_methods);
+
+            for (_idx, method) in method_entries {
+                let fn_ty = self.check_anon_object_method(method, prelim_self_ty);
+                let sig_id = self.types.intern_function(fn_ty);
+                let key = method.name.as_str().to_string();
+                fields_map.remove(&key);
+                methods_map.insert(
+                    key.clone(),
+                    AnonMethodTy {
+                        name: key,
+                        sig: sig_id,
+                        is_optional: false,
+                    },
+                );
+            }
+        }
+
+        if had_spread_error {
+            return self.record_node_type(expr.id, self.types.error());
+        }
+
+        let fields: Vec<AnonFieldTy> = fields_map.into_values().collect();
+        let methods: Vec<AnonMethodTy> = methods_map.into_values().collect();
+        let anon_ty = self.types.intern_anonymous_struct(fields, methods);
+        let recorded = self.record_node_type(expr.id, anon_ty);
+
+        if let Some(exp_ty) = expected {
+            self.state.infer.check_assignable(
+                self.types,
+                self.symbols,
+                self.prelude,
+                self.diagnostics,
+                self.file_id,
+                self.options.pointer_width,
+                recorded,
+                exp_ty,
+                expr.span,
+            );
+        }
+        recorded
+    }
+
+    /// Type-checks an object literal method body with `this` bound to `self_ty` and returns its [`FunctionTy`].
+    fn check_anon_object_method(
+        &mut self,
+        method: &'ast ObjectMethod,
+        self_ty: TyId,
+    ) -> FunctionTy {
+        let saved_scope = self.state.current_scope;
+        let saved_owner_type = self.state.owner_type;
+        let saved_owner_ctx = self.state.owner_ctx;
+        let saved_ret_mode = self.state.ret_mode.clone();
+        let saved_loop_depth = self.state.loop_depth;
+        let saved_labels = std::mem::take(&mut self.state.labels);
+        let saved_in_default_arg = self.state.in_default_arg;
+        let saved_forbidden_params = std::mem::take(&mut self.state.forbidden_default_params);
+
+        let fn_scope = self
+            .symbols
+            .create_scope(ScopeKind::Function(SymbolId::DUMMY), Some(saved_scope));
+
+        let mut fn_params = Vec::with_capacity(
+            method.params.params.len() + usize::from(method.params.rest.is_some()),
+        );
+        let mut seen_optional = false;
+        let mut param_names: Vec<String> = Vec::with_capacity(method.params.params.len());
+
+        // Resolve parameters sequentially so any default expression sees only preceding parameters.
+        for param in &method.params.params {
+            if param.is_optional && param.default.is_some() {
+                self.diagnostics.push(diagnostic::invalid_declaration(
+                    self.file_id,
+                    param.span,
+                    "Parameter cannot have both `?` optional marker and a default value",
+                ));
+            }
+            let is_opt = param.is_optional || param.default.is_some();
+            if is_opt {
+                seen_optional = true;
+            } else if seen_optional {
+                self.diagnostics.push(diagnostic::invalid_declaration(
+                    self.file_id,
+                    param.span,
+                    "Required parameter cannot follow an optional parameter",
+                ));
+            }
+
+            let raw_ty = if let Some(ty_node) = &param.ty {
+                self.resolve_ast_type(ty_node)
+            } else {
+                let name_label = match &param.target {
+                    BindingTarget::Ident(id) => format!("parameter `{}`", id.as_str()),
+                    _ => "parameter".to_string(),
+                };
+                self.diagnostics.push(diagnostic::missing_type_annotation(
+                    self.file_id,
+                    param.span,
+                    &name_label,
+                ));
+                self.types.error()
+            };
+            let is_question_opt = param.is_optional && param.default.is_none();
+            let param_ty = if is_question_opt
+                && !raw_ty.is_dummy()
+                && !self.types.is_error(raw_ty)
+                && self.prelude.as_option(self.types, raw_ty).is_none()
+            {
+                self.prelude.option_ty(self.types, raw_ty)
+            } else {
+                raw_ty
+            };
+
+            if let Some(default_expr) = &param.default {
+                self.state.current_scope = fn_scope;
+                self.state.owner_type = None;
+                self.state.owner_ctx = None;
+                self.state.in_default_arg = true;
+                self.state.forbidden_default_params.clear();
+                for p in &method.params.params[param_names.len()..] {
+                    if let BindingTarget::Ident(id) = &p.target {
+                        self.state
+                            .forbidden_default_params
+                            .insert(id.as_str().to_string());
+                    }
+                }
+                self.check_expr(default_expr, param_ty);
+                self.state.in_default_arg = false;
+                self.state.forbidden_default_params.clear();
+                self.state.current_scope = saved_scope;
+            }
+
+            if let BindingTarget::Ident(id) = &param.target {
+                param_names.push(id.as_str().to_string());
+                let sym = Symbol::new(
+                    id.as_str(),
+                    SymbolKind::Variable {
+                        binding: BindingKind::Param,
+                        is_global: false,
+                    },
+                    self.module.module_id,
+                    self.file_id,
+                    id.span,
+                    Visibility::ModulePrivate,
+                )
+                .with_ty(param_ty);
+                match self.symbols.declare(fn_scope, sym) {
+                    Ok(sym_id) => self.module.set_span_symbol(id.span, sym_id),
+                    Err(err) => {
+                        let prev = self.symbols.get(err.existing);
+                        self.diagnostics.push(diagnostic::duplicate_definition(
+                            self.file_id,
+                            id.span,
+                            id.as_str(),
+                            prev.file_id,
+                            prev.span,
+                        ));
+                    }
+                }
+            } else {
+                param_names.push(String::new());
+            }
+
+            fn_params.push(FnParamTy {
+                ty: param_ty,
+                is_optional: is_opt,
+                is_question_optional: is_question_opt,
+                is_rest: false,
+                is_readonly: param.is_readonly,
+            });
+        }
+
+        if let Some(rest) = &method.params.rest {
+            let rest_ty = if let Some(ty_node) = &rest.ty {
+                self.resolve_ast_type(ty_node)
+            } else {
+                self.diagnostics.push(diagnostic::missing_type_annotation(
+                    self.file_id,
+                    rest.span,
+                    &format!("rest parameter `{}`", rest.name.as_str()),
+                ));
+                self.types.error()
+            };
+            let sym = Symbol::new(
+                rest.name.as_str(),
+                SymbolKind::Variable {
+                    binding: BindingKind::RestParam,
+                    is_global: false,
+                },
+                self.module.module_id,
+                self.file_id,
+                rest.name.span,
+                Visibility::ModulePrivate,
+            )
+            .with_ty(rest_ty);
+            if let Ok(sym_id) = self.symbols.declare(fn_scope, sym) {
+                self.module.set_span_symbol(rest.name.span, sym_id);
+            }
+            fn_params.push(FnParamTy {
+                ty: rest_ty,
+                is_optional: false,
+                is_question_optional: false,
+                is_rest: true,
+                is_readonly: false,
+            });
+        }
+
+        let (explicit_ret, type_predicate) = match &method.return_type {
+            Some(ReturnType::Type(ty_node)) => (Some(self.resolve_ast_type(ty_node)), None),
+            Some(ReturnType::Predicate(pred)) => {
+                let target_ty = self.resolve_ast_type(&pred.ty);
+                let param_index = method.params.params.iter().position(|p| match &p.target {
+                    BindingTarget::Ident(id) => id.as_str() == pred.target.as_str(),
+                    _ => false,
+                });
+                let tp = param_index.map(|idx| TypePredicateTy {
+                    param_index: idx,
+                    target_ty,
+                });
+                (Some(self.types.bool()), tp)
+            }
+            None => (None, None),
+        };
+
+        self.state.current_scope = fn_scope;
+        self.state.owner_type = Some(OwnerTypeInfo {
+            owner_sym: SymbolId::DUMMY,
+            self_ty,
+            base_class: None,
+            is_struct: true,
+            is_static: false,
+            is_constructor: false,
+        });
+        self.state.owner_ctx = None;
+        self.state.ret_mode = match explicit_ret {
+            Some(expected) => ReturnMode::Explicit {
+                expected,
+                disallow_value: false,
+            },
+            None => ReturnMode::Infer { inferred: None },
+        };
+        self.state.loop_depth = 0;
+        self.state.in_default_arg = false;
+
+        self.check_block_stmts(&method.body, false);
+
+        let ret_ty = match (&self.state.ret_mode, explicit_ret) {
+            (_, Some(exp)) => exp,
+            (ReturnMode::Infer { inferred }, None) => {
+                let raw_ret = inferred.unwrap_or_else(|| self.types.void());
+                self.state.infer.resolve_shallow(self.types, raw_ret)
+            }
+            _ => self.types.void(),
+        };
+
+        self.state.current_scope = saved_scope;
+        self.state.owner_type = saved_owner_type;
+        self.state.owner_ctx = saved_owner_ctx;
+        self.state.ret_mode = saved_ret_mode;
+        self.state.loop_depth = saved_loop_depth;
+        self.state.labels = saved_labels;
+        self.state.in_default_arg = saved_in_default_arg;
+        self.state.forbidden_default_params = saved_forbidden_params;
+
+        FunctionTy {
+            type_param_count: 0,
+            params: fn_params,
+            is_variadic: method.params.rest.is_some(),
+            ret: ret_ty,
+            type_predicate,
+        }
+    }
+
+    /// Type-checks a dictionary literal `{ "k": v, [expr]: v, ...dict }` as `Map<K, V>` or `ReadonlyMap<K, V>`.
+    fn check_dict_literal(
+        &mut self,
+        expr: &'ast Expr,
+        members: &'ast [ObjectMember],
+        pre_spreads: &HashMap<usize, TyId>,
+        expected: Option<TyId>,
+        had_spread_error: bool,
+    ) -> TyId {
+        if let Some(exp_ty) = expected {
+            let resolved_exp = self.state.infer.resolve_shallow(self.types, exp_ty);
+            if let Some((exp_k, exp_v)) = self
+                .prelude
+                .as_map(self.types, resolved_exp)
+                .or_else(|| self.prelude.as_readonly_map(self.types, resolved_exp))
+            {
+                for (idx, member) in members.iter().enumerate() {
+                    match member {
+                        ObjectMember::Property { name, value, .. } => {
+                            self.check_dict_key_against(name, exp_k);
+                            self.check_expr(value, exp_v);
+                        }
+                        ObjectMember::Spread { span, .. } => {
+                            if let Some(&sp_ty) = pre_spreads.get(&idx) {
+                                if let Some((sp_k, sp_v)) = self
+                                    .prelude
+                                    .as_map(self.types, sp_ty)
+                                    .or_else(|| self.prelude.as_readonly_map(self.types, sp_ty))
+                                {
+                                    self.state.infer.check_assignable(
+                                        self.types,
+                                        self.symbols,
+                                        self.prelude,
+                                        self.diagnostics,
+                                        self.file_id,
+                                        self.options.pointer_width,
+                                        sp_k,
+                                        exp_k,
+                                        *span,
+                                    );
+                                    self.state.infer.check_assignable(
+                                        self.types,
+                                        self.symbols,
+                                        self.prelude,
+                                        self.diagnostics,
+                                        self.file_id,
+                                        self.options.pointer_width,
+                                        sp_v,
+                                        exp_v,
+                                        *span,
+                                    );
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                return if had_spread_error {
+                    self.record_node_type(expr.id, self.types.error())
+                } else {
+                    self.record_node_type(expr.id, resolved_exp)
+                };
+            }
+        }
+
+        let mut unified_key: Option<TyId> = None;
+        let mut unified_val: Option<TyId> = None;
+
+        // Synthesize and unify key/value types across all entries and spread maps without implicit `Object` boxing.
+        for (idx, member) in members.iter().enumerate() {
+            match member {
+                ObjectMember::Property { name, value, span } => {
+                    let k_ty = self.synth_dict_key(name);
+                    let v_ty = self.synth_expr(value);
+                    unified_key = Some(match unified_key {
+                        None => k_ty,
+                        Some(prev) => self.unify_collection_elem(name.span(), prev, k_ty),
+                    });
+                    unified_val = Some(match unified_val {
+                        None => v_ty,
+                        Some(prev) => self.unify_collection_elem(*span, prev, v_ty),
+                    });
+                }
+                ObjectMember::Spread { span, .. } => {
+                    if let Some(&sp_ty) = pre_spreads.get(&idx) {
+                        if let Some((sp_k, sp_v)) = self
+                            .prelude
+                            .as_map(self.types, sp_ty)
+                            .or_else(|| self.prelude.as_readonly_map(self.types, sp_ty))
+                        {
+                            unified_key = Some(match unified_key {
+                                None => sp_k,
+                                Some(prev) => self.unify_collection_elem(*span, prev, sp_k),
+                            });
+                            unified_val = Some(match unified_val {
+                                None => sp_v,
+                                Some(prev) => self.unify_collection_elem(*span, prev, sp_v),
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if had_spread_error {
+            return self.record_node_type(expr.id, self.types.error());
+        }
+
+        let key_ty = unified_key.unwrap_or_else(|| self.types.error());
+        let val_ty = unified_val.unwrap_or_else(|| self.types.error());
+        let map_ty = if self.types.is_error(key_ty) || self.types.is_error(val_ty) {
+            self.types.error()
+        } else {
+            self.prelude.map_ty(self.types, key_ty, val_ty)
+        };
+        let recorded = self.record_node_type(expr.id, map_ty);
+
+        if let Some(exp_ty) = expected {
+            self.state.infer.check_assignable(
+                self.types,
+                self.symbols,
+                self.prelude,
+                self.diagnostics,
+                self.file_id,
+                self.options.pointer_width,
+                recorded,
+                exp_ty,
+                expr.span,
+            );
+        }
+        recorded
+    }
+
+    /// Synthesizes the key type of a dictionary literal property (`"k"`, numeric literal, or `[expr]`).
+    fn synth_dict_key(&mut self, name: &'ast PropertyName) -> TyId {
+        match name {
+            PropertyName::String(_) => self.types.string(),
+            PropertyName::Numeric(lit) => match &lit.kind {
+                LiteralKind::Integer(int_lit) => self.state.infer.fresh_int_literal(
+                    self.types,
+                    int_lit.value as i128,
+                    lit.span,
+                    NodeId::DUMMY,
+                ),
+                LiteralKind::Float(_) => self.types.f64(),
+                _ => self.types.error(),
+            },
+            PropertyName::Computed(k_expr) => self.synth_expr(k_expr),
+            PropertyName::Ident(_) => self.types.error(),
+        }
+    }
+
+    /// Checks a dictionary literal property key against an expected `Map<K, V>` key type `exp_k`.
+    fn check_dict_key_against(&mut self, name: &'ast PropertyName, exp_k: TyId) {
+        match name {
+            PropertyName::Computed(k_expr) => {
+                self.check_expr(k_expr, exp_k);
+            }
+            PropertyName::String(_) | PropertyName::Numeric(_) => {
+                let k_ty = self.synth_dict_key(name);
+                self.state.infer.check_assignable(
+                    self.types,
+                    self.symbols,
+                    self.prelude,
+                    self.diagnostics,
+                    self.file_id,
+                    self.options.pointer_width,
+                    k_ty,
+                    exp_k,
+                    name.span(),
+                );
+            }
+            PropertyName::Ident(_) => {}
         }
     }
 }

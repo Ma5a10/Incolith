@@ -584,6 +584,64 @@ impl InferContext {
                 Some(types.intern_tuple(elems))
             }
             (
+                Ty::AnonymousStruct {
+                    fields: fa,
+                    methods: ma,
+                },
+                Ty::AnonymousStruct {
+                    fields: fb,
+                    methods: mb,
+                },
+            ) if fa.len() == fb.len() && ma.len() == mb.len() => {
+                let mut fields = Vec::with_capacity(fa.len());
+                for (a, b) in fa.iter().zip(fb.iter()) {
+                    if a.name != b.name
+                        || a.is_readonly != b.is_readonly
+                        || a.is_optional != b.is_optional
+                    {
+                        return None;
+                    }
+                    let ty = self.unify(
+                        types,
+                        _symbols,
+                        diagnostics,
+                        file_id,
+                        pointer_width,
+                        a.ty,
+                        b.ty,
+                        _span,
+                    )?;
+                    fields.push(AnonFieldTy {
+                        name: a.name.clone(),
+                        ty,
+                        is_readonly: a.is_readonly,
+                        is_optional: a.is_optional,
+                    });
+                }
+                let mut methods = Vec::with_capacity(ma.len());
+                for (a, b) in ma.iter().zip(mb.iter()) {
+                    if a.name != b.name || a.is_optional != b.is_optional {
+                        return None;
+                    }
+                    let sig = self.unify(
+                        types,
+                        _symbols,
+                        diagnostics,
+                        file_id,
+                        pointer_width,
+                        a.sig,
+                        b.sig,
+                        _span,
+                    )?;
+                    methods.push(AnonMethodTy {
+                        name: a.name.clone(),
+                        sig,
+                        is_optional: a.is_optional,
+                    });
+                }
+                Some(types.intern_anonymous_struct(fields, methods))
+            }
+            (
                 Ty::Pointer {
                     is_const: ca,
                     elem: ea,
@@ -732,6 +790,20 @@ impl InferContext {
             return true;
         }
 
+        if self.try_assign_with_inference(
+            types,
+            symbols,
+            prelude,
+            diagnostics,
+            file_id,
+            pointer_width,
+            from,
+            to,
+            span,
+        ) {
+            return true;
+        }
+
         if self
             .unify(
                 types,
@@ -787,6 +859,137 @@ impl InferContext {
             &found_str,
         ));
         false
+    }
+
+    /// Attempts directional assignment checking when `from` or `to` still contains unresolved
+    /// inference variables (such as `{integer}` or `TypeVar`) and asymmetric subtyping applies.
+    ///
+    /// Unlike `subtype::is_assignable` (which requires already-resolved types) and `unify`
+    /// (which enforces symmetric equality), this helper bridges two cases:
+    /// 1. `AnonymousStruct` -> `AnonymousStruct`: enforces exact field/method shapes and allows
+    ///    mutable-to-`readonly` relaxation on fields while recursively checking or unifying
+    ///    member types so unresolved `{integer}` literals (e.g., `{ x: 1 }` -> `{ readonly x: int }`)
+    ///    can be constrained.
+    /// 2. Mutable collection/view -> readonly view (`Array<T> -> ReadonlyArray<T>`,
+    ///    `Span<T> -> ReadonlySpan<T>`, `Map<K, V> -> ReadonlyMap<K, V>`): checks nominal view
+    ///    compatibility while unifying invariant type arguments across the pair.
+    #[allow(clippy::too_many_arguments)]
+    fn try_assign_with_inference(
+        &mut self,
+        types: &mut TypeInterner,
+        symbols: &SymbolTable,
+        prelude: &PreludeSymbols,
+        diagnostics: &mut DiagnosticBag,
+        file_id: FileId,
+        pointer_width: PointerWidth,
+        from: TyId,
+        to: TyId,
+        span: Span,
+    ) -> bool {
+        // Dispatch asymmetric subtyping rules that cannot be satisfied by pure symmetric unification.
+        match (types.get(from).clone(), types.get(to).clone()) {
+            // Exact-shape anonymous struct comparison with mutable -> readonly relaxation and recursive inference.
+            (
+                Ty::AnonymousStruct {
+                    fields: fa,
+                    methods: ma,
+                },
+                Ty::AnonymousStruct {
+                    fields: fb,
+                    methods: mb,
+                },
+            ) if fa.len() == fb.len() && ma.len() == mb.len() => {
+                for (a, b) in fa.iter().zip(fb.iter()) {
+                    if a.name != b.name
+                        || a.is_optional != b.is_optional
+                        || (a.is_readonly && !b.is_readonly)
+                    {
+                        return false;
+                    }
+                    let af = self.resolve_shallow(types, a.ty);
+                    let bf = self.resolve_shallow(types, b.ty);
+                    if !subtype::is_assignable(types, symbols, prelude, af, bf)
+                        && !self.try_assign_with_inference(
+                            types,
+                            symbols,
+                            prelude,
+                            diagnostics,
+                            file_id,
+                            pointer_width,
+                            af,
+                            bf,
+                            span,
+                        )
+                        && self
+                            .unify(
+                                types,
+                                symbols,
+                                diagnostics,
+                                file_id,
+                                pointer_width,
+                                af,
+                                bf,
+                                span,
+                            )
+                            .is_none()
+                    {
+                        return false;
+                    }
+                }
+                for (a, b) in ma.iter().zip(mb.iter()) {
+                    if a.name != b.name || a.is_optional != b.is_optional {
+                        return false;
+                    }
+                    if !subtype::is_assignable(types, symbols, prelude, a.sig, b.sig)
+                        && self
+                            .unify(
+                                types,
+                                symbols,
+                                diagnostics,
+                                file_id,
+                                pointer_width,
+                                a.sig,
+                                b.sig,
+                                span,
+                            )
+                            .is_none()
+                    {
+                        return false;
+                    }
+                }
+                true
+            }
+            // Mutable-to-readonly view upcasts with invariant type-argument unification.
+            (
+                Ty::Named {
+                    symbol: sub_sym,
+                    type_args: sub_args,
+                },
+                Ty::Named {
+                    symbol: base_sym,
+                    type_args: base_args,
+                },
+            ) if ((sub_sym == prelude.array && base_sym == prelude.readonly_array)
+                || (sub_sym == prelude.span && base_sym == prelude.readonly_span)
+                || (sub_sym == prelude.map && base_sym == prelude.readonly_map))
+                && sub_args.len() == base_args.len() =>
+            {
+                sub_args.iter().zip(base_args.iter()).all(|(&a, &b)| {
+                    self.unify(
+                        types,
+                        symbols,
+                        diagnostics,
+                        file_id,
+                        pointer_width,
+                        a,
+                        b,
+                        span,
+                    )
+                    .is_some()
+                })
+            }
+            _ => false,
+        }
     }
 
     /// Finalizes all remaining inference variables at scope end and rewrites tracked side-table entries.

@@ -81,13 +81,19 @@ fn test_readonly_array_resolution_formatting_and_contextual_literals() {
     assert_clean(&out);
 
     let entry = out.model.entry_module().unwrap();
-    let fn_sym = out.model.symbols.lookup(entry.root_scope, "sumReadonly").unwrap();
+    let fn_sym = out
+        .model
+        .symbols
+        .lookup(entry.root_scope, "sumReadonly")
+        .unwrap();
     let fn_ty = out.model.symbols.get(fn_sym).ty.unwrap();
     let Ty::Function(f) = out.model.types.get(fn_ty) else {
         panic!("expected function type");
     };
     assert_eq!(
-        out.model.types.format_ty(f.params[0].ty, &out.model.symbols),
+        out.model
+            .types
+            .format_ty(f.params[0].ty, &out.model.symbols),
         "readonly int[]"
     );
 
@@ -211,6 +217,10 @@ fn test_readonly_views_and_const_fixed_array_span_mutability() {
         ),
         (
             SemaErrorCode::UndefinedMember,
+            "function f(m: ReadonlyMap<int, string>) { m.clear() }",
+        ),
+        (
+            SemaErrorCode::InvalidCastOrOperator,
             "function f(m: ReadonlyMap<string, int>) { m.clear() }",
         ),
         (

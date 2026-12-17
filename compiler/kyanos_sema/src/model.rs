@@ -24,6 +24,12 @@ pub enum Resolution {
     EnumVariant(SymbolId),
     /// Field, method, constructor, or accessor resolved on a receiver.
     Member(SymbolId),
+    /// Field resolved by sorted index on an anonymous struct type.
+    AnonField(usize),
+    /// Method resolved by sorted index on an anonymous struct type.
+    AnonMethod(usize),
+    /// Dynamic string key accessed via dot notation on `Map<string, V>` or `ReadonlyMap<string, V>`.
+    MapKey,
     /// Resolved semantic type (for type annotation or cast target nodes).
     Type(TyId),
     /// Built-in primitive keyword type.

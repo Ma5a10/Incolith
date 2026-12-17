@@ -59,7 +59,7 @@ enum VisitColor {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ConstEvalError {
+pub(crate) enum ConstEvalError {
     NonConstant,
     DivByZero,
     Overflow,
@@ -2163,7 +2163,8 @@ impl<'a, 'b> Resolver<'a, 'b> {
                         let elem_ty = self.resolve_type(elem, scope, owner_ctx);
                         let ro_id = self.prelude.readonly_array_ty(self.types, elem_ty);
                         self.module.set_node_type(inner.id, ro_id);
-                        self.module.set_resolution(inner.id, Resolution::Type(ro_id));
+                        self.module
+                            .set_resolution(inner.id, Resolution::Type(ro_id));
                         ro_id
                     }
                     _ => {
@@ -2791,111 +2792,16 @@ impl<'a, 'b> Resolver<'a, 'b> {
 
     /// Evaluates a compile-time constant integer expression for array lengths and enum discriminants.
     fn eval_const_int(&mut self, expr: &Expr) -> Result<i128, ConstEvalError> {
-        match &expr.kind {
-            ExprKind::Literal(lit) => match &lit.kind {
-                LiteralKind::Integer(int_lit) => Ok(int_lit.value as i128),
-                _ => Err(ConstEvalError::NonConstant),
-            },
-            ExprKind::Parenthesized(inner) => self.eval_const_int(inner),
-            ExprKind::UnaryPrefix { op, target } => {
-                let val = self.eval_const_int(target)?;
-                match op {
-                    PrefixUnaryOp::Plus => Ok(val),
-                    PrefixUnaryOp::Minus => val.checked_neg().ok_or(ConstEvalError::Overflow),
-                    PrefixUnaryOp::BitNot => Ok(!val),
-                    _ => Err(ConstEvalError::NonConstant),
-                }
-            }
-            ExprKind::Binary { op, left, right } => {
-                let l = self.eval_const_int(left)?;
-                let r = self.eval_const_int(right)?;
-                match op {
-                    BinaryOp::Add => l.checked_add(r).ok_or(ConstEvalError::Overflow),
-                    BinaryOp::Sub => l.checked_sub(r).ok_or(ConstEvalError::Overflow),
-                    BinaryOp::Mul => l.checked_mul(r).ok_or(ConstEvalError::Overflow),
-                    BinaryOp::Div => {
-                        if r == 0 {
-                            Err(ConstEvalError::DivByZero)
-                        } else {
-                            l.checked_div(r).ok_or(ConstEvalError::Overflow)
-                        }
-                    }
-                    BinaryOp::Rem => {
-                        if r == 0 {
-                            Err(ConstEvalError::DivByZero)
-                        } else {
-                            l.checked_rem(r).ok_or(ConstEvalError::Overflow)
-                        }
-                    }
-                    BinaryOp::Pow => {
-                        let exp = u32::try_from(r).map_err(|_| ConstEvalError::Overflow)?;
-                        l.checked_pow(exp).ok_or(ConstEvalError::Overflow)
-                    }
-                    BinaryOp::BitAnd => Ok(l & r),
-                    BinaryOp::BitOr => Ok(l | r),
-                    BinaryOp::BitXor => Ok(l ^ r),
-                    BinaryOp::Shl => {
-                        let shift = u32::try_from(r).map_err(|_| ConstEvalError::Overflow)?;
-                        if shift >= 128 {
-                            Err(ConstEvalError::Overflow)
-                        } else {
-                            Ok(l.wrapping_shl(shift))
-                        }
-                    }
-                    BinaryOp::Shr => {
-                        let shift = u32::try_from(r).map_err(|_| ConstEvalError::Overflow)?;
-                        if shift >= 128 {
-                            Err(ConstEvalError::Overflow)
-                        } else {
-                            Ok(l.wrapping_shr(shift))
-                        }
-                    }
-                    BinaryOp::Ushr => {
-                        let shift = u32::try_from(r).map_err(|_| ConstEvalError::Overflow)?;
-                        if shift >= 128 {
-                            Err(ConstEvalError::Overflow)
-                        } else {
-                            Ok(((l as u128).wrapping_shr(shift)) as i128)
-                        }
-                    }
-                    _ => Err(ConstEvalError::NonConstant),
-                }
-            }
-            ExprKind::Ident(ident) => {
-                let Some(sym_id) = self.symbols.lookup_local(self.root_scope, ident.as_str())
-                else {
-                    return Err(ConstEvalError::NonConstant);
-                };
-                if !matches!(
-                    self.symbols.get(sym_id).kind,
-                    SymbolKind::Variable {
-                        binding: crate::symbol::BindingKind::Const,
-                        is_global: true,
-                    }
-                ) {
-                    return Err(ConstEvalError::NonConstant);
-                }
-
-                if let Some(&cached) = self.const_eval_cache.get(&sym_id) {
-                    return cached;
-                }
-                if self.const_eval_stack.contains(&sym_id) {
-                    return Err(ConstEvalError::Cycle);
-                }
-
-                let Some(&init_expr) = self.const_exprs.get(&sym_id) else {
-                    return Err(ConstEvalError::NonConstant);
-                };
-
-                self.const_eval_stack.push(sym_id);
-                let res = self.eval_const_int(init_expr);
-                self.const_eval_stack.pop();
-
-                self.const_eval_cache.insert(sym_id, res);
-                res
-            }
-            _ => Err(ConstEvalError::NonConstant),
-        }
+        eval_const_int_in_scope(
+            self.symbols,
+            self.root_scope,
+            self.const_exprs,
+            None,
+            &mut self.const_eval_cache,
+            &mut self.const_eval_stack,
+            expr,
+            0,
+        )
     }
 
     // -------------------------------------------------------------------------
@@ -3579,5 +3485,172 @@ pub(crate) fn int_range(prim: PrimitiveTy, pointer_width: PointerWidth) -> (i128
             PointerWidth::Bits64 => (0, u64::MAX as i128),
         },
         _ => (i32::MIN as i128, i32::MAX as i128),
+    }
+}
+
+/// Evaluates a compile-time constant integer expression starting from `scope` with cycle and depth guards.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_const_int_in_scope<'a>(
+    symbols: &SymbolTable,
+    scope: ScopeId,
+    global_const_exprs: &HashMap<SymbolId, &'a Expr>,
+    local_const_exprs: Option<&HashMap<SymbolId, &'a Expr>>,
+    cache: &mut HashMap<SymbolId, Result<i128, ConstEvalError>>,
+    stack: &mut Vec<SymbolId>,
+    expr: &Expr,
+    depth: usize,
+) -> Result<i128, ConstEvalError> {
+    if depth >= 256 {
+        return Err(ConstEvalError::Overflow);
+    }
+    match &expr.kind {
+        ExprKind::Literal(lit) => match &lit.kind {
+            LiteralKind::Integer(int_lit) => Ok(int_lit.value as i128),
+            _ => Err(ConstEvalError::NonConstant),
+        },
+        ExprKind::Parenthesized(inner) => eval_const_int_in_scope(
+            symbols,
+            scope,
+            global_const_exprs,
+            local_const_exprs,
+            cache,
+            stack,
+            inner,
+            depth + 1,
+        ),
+        ExprKind::UnaryPrefix { op, target } => {
+            let val = eval_const_int_in_scope(
+                symbols,
+                scope,
+                global_const_exprs,
+                local_const_exprs,
+                cache,
+                stack,
+                target,
+                depth + 1,
+            )?;
+            match op {
+                PrefixUnaryOp::Plus => Ok(val),
+                PrefixUnaryOp::Minus => val.checked_neg().ok_or(ConstEvalError::Overflow),
+                PrefixUnaryOp::BitNot => Ok(!val),
+                _ => Err(ConstEvalError::NonConstant),
+            }
+        }
+        ExprKind::Binary { op, left, right } => {
+            let l = eval_const_int_in_scope(
+                symbols,
+                scope,
+                global_const_exprs,
+                local_const_exprs,
+                cache,
+                stack,
+                left,
+                depth + 1,
+            )?;
+            let r = eval_const_int_in_scope(
+                symbols,
+                scope,
+                global_const_exprs,
+                local_const_exprs,
+                cache,
+                stack,
+                right,
+                depth + 1,
+            )?;
+            match op {
+                BinaryOp::Add => l.checked_add(r).ok_or(ConstEvalError::Overflow),
+                BinaryOp::Sub => l.checked_sub(r).ok_or(ConstEvalError::Overflow),
+                BinaryOp::Mul => l.checked_mul(r).ok_or(ConstEvalError::Overflow),
+                BinaryOp::Div => {
+                    if r == 0 {
+                        Err(ConstEvalError::DivByZero)
+                    } else {
+                        l.checked_div(r).ok_or(ConstEvalError::Overflow)
+                    }
+                }
+                BinaryOp::Rem => {
+                    if r == 0 {
+                        Err(ConstEvalError::DivByZero)
+                    } else {
+                        l.checked_rem(r).ok_or(ConstEvalError::Overflow)
+                    }
+                }
+                BinaryOp::Pow => {
+                    let exp = u32::try_from(r).map_err(|_| ConstEvalError::Overflow)?;
+                    l.checked_pow(exp).ok_or(ConstEvalError::Overflow)
+                }
+                BinaryOp::BitAnd => Ok(l & r),
+                BinaryOp::BitOr => Ok(l | r),
+                BinaryOp::BitXor => Ok(l ^ r),
+                BinaryOp::Shl => {
+                    let shift = u32::try_from(r).map_err(|_| ConstEvalError::Overflow)?;
+                    if shift >= 128 {
+                        Err(ConstEvalError::Overflow)
+                    } else {
+                        Ok(l.wrapping_shl(shift))
+                    }
+                }
+                BinaryOp::Shr => {
+                    let shift = u32::try_from(r).map_err(|_| ConstEvalError::Overflow)?;
+                    if shift >= 128 {
+                        Err(ConstEvalError::Overflow)
+                    } else {
+                        Ok(l.wrapping_shr(shift))
+                    }
+                }
+                BinaryOp::Ushr => {
+                    let shift = u32::try_from(r).map_err(|_| ConstEvalError::Overflow)?;
+                    if shift >= 128 {
+                        Err(ConstEvalError::Overflow)
+                    } else {
+                        Ok(((l as u128).wrapping_shr(shift)) as i128)
+                    }
+                }
+                _ => Err(ConstEvalError::NonConstant),
+            }
+        }
+        ExprKind::Ident(ident) => {
+            let sym_id = if local_const_exprs.is_some() {
+                symbols.lookup(scope, ident.as_str())
+            } else {
+                symbols.lookup_local(scope, ident.as_str())
+            }
+            .ok_or(ConstEvalError::NonConstant)?;
+            let is_const = match symbols.get(sym_id).kind {
+                SymbolKind::Variable {
+                    binding: crate::symbol::BindingKind::Const,
+                    is_global,
+                } => local_const_exprs.is_some() || is_global,
+                _ => false,
+            };
+            if !is_const {
+                return Err(ConstEvalError::NonConstant);
+            }
+            if let Some(&cached) = cache.get(&sym_id) {
+                return cached;
+            }
+            if stack.contains(&sym_id) {
+                return Err(ConstEvalError::Cycle);
+            }
+            let init_expr = local_const_exprs
+                .and_then(|m| m.get(&sym_id).copied())
+                .or_else(|| global_const_exprs.get(&sym_id).copied())
+                .ok_or(ConstEvalError::NonConstant)?;
+            stack.push(sym_id);
+            let res = eval_const_int_in_scope(
+                symbols,
+                scope,
+                global_const_exprs,
+                local_const_exprs,
+                cache,
+                stack,
+                init_expr,
+                depth + 1,
+            );
+            stack.pop();
+            cache.insert(sym_id, res);
+            res
+        }
+        _ => Err(ConstEvalError::NonConstant),
     }
 }

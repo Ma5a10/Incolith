@@ -110,6 +110,41 @@ pub(crate) fn is_assignable_with_assumptions(
             is_function_subtype(types, symbols, prelude, &fa, &fb, assumptions)
         }
         (
+            Ty::AnonymousStruct {
+                fields: fa,
+                methods: ma,
+            },
+            Ty::AnonymousStruct {
+                fields: fb,
+                methods: mb,
+            },
+        ) => {
+            if fa.len() != fb.len() || ma.len() != mb.len() {
+                return false;
+            }
+            let fields_ok = fa.iter().zip(fb.iter()).all(|(a, b)| {
+                a.name == b.name
+                    && a.is_optional == b.is_optional
+                    && (!a.is_readonly || b.is_readonly)
+                    && a.ty == b.ty
+            });
+            if !fields_ok {
+                return false;
+            }
+            ma.iter().zip(mb.iter()).all(|(a, b)| {
+                a.name == b.name
+                    && a.is_optional == b.is_optional
+                    && is_assignable_with_assumptions(
+                        types,
+                        symbols,
+                        prelude,
+                        a.sig,
+                        b.sig,
+                        assumptions,
+                    )
+            })
+        }
+        (
             Ty::Pointer {
                 is_const: false,
                 elem: e1,
@@ -1538,10 +1573,7 @@ fn lookup_instance_member_with_self(
                 _ => None,
             };
             if let Some(method_sym) = array_method_sym {
-                let raw_ty = symbols
-                    .get(method_sym)
-                    .ty
-                    .unwrap_or_else(|| types.error());
+                let raw_ty = symbols.get(method_sym).ty.unwrap_or_else(|| types.error());
                 let ty = substitute_owner_type_args(types, symbols, prelude.array, &[elem], raw_ty);
                 return Some(ResolvedMember {
                     symbol: method_sym,

@@ -11,8 +11,9 @@ use std::collections::{HashMap, HashSet};
 
 use kyanos_ast::{
     AccessorKind, BindingTarget, Block, ClassMember, Decl, DeclKind, ExportKind, Expr, ForInit,
-    ForStmt, NodeId, Parameter, Program, SourceElement, Span, Stmt, StmtKind, StructMember,
-    VarModifier, VariableDecl, VariableStmt,
+    ForIterationKind, ForStmt, NodeId, Parameter, Pattern, PatternKind, Program, SourceElement,
+    Span, Stmt, StmtKind, StructMember, TuplePatternElement, VarModifier, VariableDecl,
+    VariableStmt,
 };
 use kyanos_diag::{DiagnosticBag, FileId};
 
@@ -27,7 +28,7 @@ use crate::symbol::{
     BindingKind, ModuleId, ScopeId, ScopeKind, Symbol, SymbolId, SymbolKind, SymbolTable,
     Visibility,
 };
-use crate::types::{Ty, TyId, TypeInterner};
+use crate::types::{PrimitiveTy, Ty, TyId, TypeInterner};
 use crate::SemaErrorCode;
 use crate::SemaOptions;
 
@@ -154,6 +155,7 @@ pub(crate) fn check_module<'ast>(
         ordered_field_inits: Vec::new(),
         struct_default_fields: HashMap::new(),
         top_level_var_inits: HashMap::new(),
+        local_const_exprs: HashMap::new(),
         fn_states: HashMap::new(),
         init_states: HashMap::new(),
         state: FnCheckState::top_level(root_scope),
@@ -182,6 +184,7 @@ pub(crate) struct Pass3Checker<'a, 'ast> {
     pub(crate) ordered_field_inits: Vec<SymbolId>,
     pub(crate) struct_default_fields: HashMap<SymbolId, HashSet<String>>,
     pub(crate) top_level_var_inits: HashMap<SymbolId, TopLevelVarInit<'ast>>,
+    pub(crate) local_const_exprs: HashMap<SymbolId, &'ast Expr>,
     pub(crate) fn_states: HashMap<SymbolId, CheckState>,
     pub(crate) init_states: HashMap<SymbolId, CheckState>,
     pub(crate) state: FnCheckState,
@@ -494,18 +497,55 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
     /// Indexes top-level `let`/`const` bindings so references from functions can infer them on demand.
     fn index_top_level_var_stmt(&mut self, vs: &'ast VariableStmt) {
         for vd in &vs.declarations {
-            if let BindingTarget::Ident(ident) = &vd.target {
+            let init_entry = TopLevelVarInit {
+                decl: vd,
+                modifier: vs.modifier,
+            };
+            self.index_top_level_binding_target(&vd.target, init_entry);
+        }
+    }
+
+    /// Registers all collected symbols inside a top-level [`BindingTarget`] for on-demand resolution.
+    fn index_top_level_binding_target(
+        &mut self,
+        target: &'ast BindingTarget,
+        init_entry: TopLevelVarInit<'ast>,
+    ) {
+        match target {
+            BindingTarget::Ident(ident) => {
                 if let Some(sym_id) = self.module.span_symbol(ident.span) {
-                    self.top_level_var_inits.insert(
-                        sym_id,
-                        TopLevelVarInit {
-                            decl: vd,
-                            modifier: vs.modifier,
-                        },
-                    );
+                    self.top_level_var_inits.insert(sym_id, init_entry);
                     self.init_states.insert(sym_id, CheckState::Unchecked);
                 }
             }
+            BindingTarget::Tuple { elements, .. } => {
+                for el in elements {
+                    self.index_top_level_pattern(&el.pattern, init_entry);
+                }
+            }
+            BindingTarget::Wildcard(_) | BindingTarget::Object { .. } => {}
+        }
+    }
+
+    /// Registers collected pattern binding symbols inside a top-level destructuring declaration.
+    fn index_top_level_pattern(
+        &mut self,
+        pattern: &'ast Pattern,
+        init_entry: TopLevelVarInit<'ast>,
+    ) {
+        match &pattern.kind {
+            PatternKind::Var { name, .. } => {
+                if let Some(sym_id) = self.module.span_symbol(name.span) {
+                    self.top_level_var_inits.insert(sym_id, init_entry);
+                    self.init_states.insert(sym_id, CheckState::Unchecked);
+                }
+            }
+            PatternKind::Tuple(elements) => {
+                for el in elements {
+                    self.index_top_level_pattern(&el.pattern, init_entry);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -568,7 +608,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
     #[inline]
     pub(crate) fn caller_owner_sym(&self) -> Option<SymbolId> {
         if let Some(owner) = self.state.owner_type {
-            return Some(owner.owner_sym);
+            return (!owner.owner_sym.is_dummy()).then_some(owner.owner_sym);
         }
         let ctx = self.state.owner_ctx?;
         match self.types.get(ctx.self_ty) {
@@ -1040,20 +1080,107 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                         self.check_top_level_var_decl(vd, vs.modifier);
                     }
                 }
+                BindingTarget::Tuple { .. } => {
+                    if let Some(first_sym) = self.first_target_symbol(&vd.target) {
+                        if self.init_states.get(&first_sym).copied() == Some(CheckState::Done) {
+                            continue;
+                        }
+                    }
+                    self.check_top_level_var_decl(vd, vs.modifier);
+                }
                 BindingTarget::Wildcard(_) => {
                     if let Some(init) = &vd.init {
                         self.synth_expr(init);
                     }
                 }
-                BindingTarget::Tuple { .. } | BindingTarget::Object { .. } => {
-                    // Phase 5 handles destructuring declarations.
+                BindingTarget::Object { .. } => {
+                    // Phase 5 handles object destructuring declarations.
+                    if let Some(init) = &vd.init {
+                        self.synth_expr(init);
+                    }
                 }
             }
         }
     }
 
+    /// Returns the first collected [`SymbolId`] inside a destructuring [`BindingTarget`], if any.
+    fn first_target_symbol(&self, target: &BindingTarget) -> Option<SymbolId> {
+        match target {
+            BindingTarget::Ident(id) => self.module.span_symbol(id.span),
+            BindingTarget::Tuple { elements, .. } => elements
+                .iter()
+                .find_map(|el| self.first_pattern_symbol(&el.pattern)),
+            BindingTarget::Wildcard(_) | BindingTarget::Object { .. } => None,
+        }
+    }
+
+    /// Returns the first collected [`SymbolId`] inside a [`Pattern`], if any.
+    fn first_pattern_symbol(&self, pattern: &Pattern) -> Option<SymbolId> {
+        match &pattern.kind {
+            PatternKind::Var { name, .. } => self.module.span_symbol(name.span),
+            PatternKind::Tuple(elements) => elements
+                .iter()
+                .find_map(|el| self.first_pattern_symbol(&el.pattern)),
+            _ => None,
+        }
+    }
+
+    /// Marks all collected symbols inside `target` with `state`.
+    fn set_target_init_state(&mut self, target: &BindingTarget, state: CheckState) {
+        match target {
+            BindingTarget::Ident(id) => {
+                if let Some(sym_id) = self.module.span_symbol(id.span) {
+                    self.init_states.insert(sym_id, state);
+                }
+            }
+            BindingTarget::Tuple { elements, .. } => {
+                for el in elements {
+                    self.set_pattern_init_state(&el.pattern, state);
+                }
+            }
+            BindingTarget::Wildcard(_) | BindingTarget::Object { .. } => {}
+        }
+    }
+
+    /// Marks all collected symbols inside `pattern` with `state`.
+    fn set_pattern_init_state(&mut self, pattern: &Pattern, state: CheckState) {
+        match &pattern.kind {
+            PatternKind::Var { name, .. } => {
+                if let Some(sym_id) = self.module.span_symbol(name.span) {
+                    self.init_states.insert(sym_id, state);
+                }
+            }
+            PatternKind::Tuple(elements) => {
+                for el in elements {
+                    self.set_pattern_init_state(&el.pattern, state);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Checks a single top-level variable declarator, inferring its type if omitted.
-    fn check_top_level_var_decl(&mut self, vd: &'ast VariableDecl, _modifier: VarModifier) {
+    fn check_top_level_var_decl(&mut self, vd: &'ast VariableDecl, modifier: VarModifier) {
+        if let BindingTarget::Tuple { .. } = &vd.target {
+            if modifier == VarModifier::Const && vd.init.is_none() {
+                self.diagnostics.push(diagnostic::invalid_declaration(
+                    self.file_id,
+                    vd.span,
+                    "`const` declarations must be initialized",
+                ));
+            }
+            if let Some(first_sym) = self.first_target_symbol(&vd.target) {
+                if self.init_states.get(&first_sym).copied() == Some(CheckState::Done) {
+                    return;
+                }
+            }
+            self.set_target_init_state(&vd.target, CheckState::InProgress);
+            let source_ty = self.resolve_var_decl_source_ty(vd);
+            self.bind_destructuring_target(&vd.target, source_ty, modifier, true);
+            self.set_target_init_state(&vd.target, CheckState::Done);
+            return;
+        }
+
         let BindingTarget::Ident(ident) = &vd.target else {
             return;
         };
@@ -1188,8 +1315,26 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                     self.state.loop_depth -= 1;
                     self.state.current_scope = saved_scope;
                 }
-                ForStmt::Iteration { .. } => {
-                    // Phase 4-5 handles `for..of` / `for..in`.
+                ForStmt::Iteration {
+                    modifier,
+                    target,
+                    kind,
+                    iterable,
+                    body,
+                } => {
+                    let elem_ty = self.check_for_iteration_iterable(*kind, iterable);
+                    let saved_scope = self.state.current_scope;
+                    let loop_scope = self
+                        .symbols
+                        .create_scope(ScopeKind::Loop, Some(saved_scope));
+                    self.state.current_scope = loop_scope;
+
+                    self.bind_destructuring_target(target, elem_ty, *modifier, false);
+
+                    self.state.loop_depth += 1;
+                    self.check_stmt(body);
+                    self.state.loop_depth -= 1;
+                    self.state.current_scope = saved_scope;
                 }
             },
             StmtKind::Labeled(ls) => {
@@ -1349,6 +1494,11 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                     Ok(sym_id) => {
                         self.module.set_span_symbol(ident.span, sym_id);
                         self.state.infer.track_symbol(sym_id);
+                        if modifier == VarModifier::Const {
+                            if let Some(init) = &vd.init {
+                                self.local_const_exprs.insert(sym_id, init);
+                            }
+                        }
                     }
                     Err(err) => {
                         let prev = self.symbols.get(err.existing);
@@ -1367,8 +1517,288 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                     self.synth_expr(init);
                 }
             }
-            BindingTarget::Tuple { .. } | BindingTarget::Object { .. } => {
-                // Phase 5 handles destructuring variable bindings.
+            BindingTarget::Tuple { .. } => {
+                let source_ty = self.resolve_var_decl_source_ty(vd);
+                self.bind_destructuring_target(&vd.target, source_ty, modifier, false);
+            }
+            BindingTarget::Object { .. } => {
+                // Phase 5 handles object destructuring variable bindings.
+                if let Some(init) = &vd.init {
+                    self.synth_expr(init);
+                }
+            }
+        }
+    }
+
+    /// Resolves the element/value type of `for..of` or `for..in` iterable expressions.
+    fn check_for_iteration_iterable(
+        &mut self,
+        kind: ForIterationKind,
+        iterable: &'ast Expr,
+    ) -> TyId {
+        let iter_raw = self.synth_expr(iterable);
+        let iter_ty = self.state.infer.resolve_shallow(self.types, iter_raw);
+        if self.types.is_error(iter_ty) {
+            return self.types.error();
+        }
+        let inner = match self.types.get(iter_ty) {
+            Ty::Reference { elem, .. } => *elem,
+            _ => iter_ty,
+        };
+
+        match kind {
+            ForIterationKind::Of => {
+                if let Some(elem_ty) = self
+                    .prelude
+                    .as_array(self.types, inner)
+                    .or_else(|| self.prelude.as_readonly_array(self.types, inner))
+                    .or_else(|| self.prelude.as_span(self.types, inner))
+                    .or_else(|| self.prelude.as_readonly_span(self.types, inner))
+                {
+                    return elem_ty;
+                }
+                if let Some((k_ty, v_ty)) = self
+                    .prelude
+                    .as_map(self.types, inner)
+                    .or_else(|| self.prelude.as_readonly_map(self.types, inner))
+                {
+                    return self.types.intern_tuple(vec![k_ty, v_ty]);
+                }
+                match self.types.get(inner) {
+                    Ty::FixedArray { elem, .. } => *elem,
+                    Ty::Primitive(PrimitiveTy::String) => self.types.char(),
+                    Ty::Error => self.types.error(),
+                    _ => {
+                        let found = self.types.format_ty(iter_ty, self.symbols);
+                        self.diagnostics.push(diagnostic::invalid_cast_or_operator(
+                            self.file_id,
+                            iterable.span,
+                            format!("Cannot iterate over type `{}` with `for..of`", found),
+                        ));
+                        self.types.error()
+                    }
+                }
+            }
+            ForIterationKind::In => {
+                if let Some((k_ty, _v_ty)) = self
+                    .prelude
+                    .as_map(self.types, inner)
+                    .or_else(|| self.prelude.as_readonly_map(self.types, inner))
+                {
+                    return k_ty;
+                }
+                if self.types.is_error(inner) {
+                    return self.types.error();
+                }
+                let found = self.types.format_ty(iter_ty, self.symbols);
+                self.diagnostics.push(diagnostic::invalid_cast_or_operator(
+                    self.file_id,
+                    iterable.span,
+                    format!(
+                        "`for..in` can only iterate over `Map` or `ReadonlyMap` keys (found `{}`); use `for..of` for arrays, spans, or strings",
+                        found
+                    ),
+                ));
+                self.types.error()
+            }
+        }
+    }
+
+    /// Resolves the source type of a destructuring `VariableDecl` from its optional annotation and initializer.
+    fn resolve_var_decl_source_ty(&mut self, vd: &'ast VariableDecl) -> TyId {
+        let ann_ty = vd.ty.as_ref().map(|t| self.resolve_ast_type(t));
+        match (ann_ty, &vd.init) {
+            (Some(ann), Some(init)) => {
+                self.check_expr(init, ann);
+                ann
+            }
+            (Some(ann), None) => ann,
+            (None, Some(init)) => {
+                let ty = self.synth_expr(init);
+                if ty == self.types.void() {
+                    self.diagnostics.push(diagnostic::type_mismatch(
+                        self.file_id,
+                        init.span,
+                        "non-void value",
+                        "void",
+                    ));
+                    self.types.error()
+                } else {
+                    ty
+                }
+            }
+            (None, None) => {
+                self.diagnostics
+                    .push(diagnostic::cannot_infer_without_context(
+                        self.file_id,
+                        vd.span,
+                        "Destructuring declaration requires a type annotation or initializer",
+                    ));
+                self.types.error()
+            }
+        }
+    }
+
+    /// Binds variables inside a destructuring [`BindingTarget`] (`Ident`, `Wildcard`, or basic `Tuple`).
+    fn bind_destructuring_target(
+        &mut self,
+        target: &'ast BindingTarget,
+        ty: TyId,
+        modifier: VarModifier,
+        is_top_level: bool,
+    ) {
+        match target {
+            BindingTarget::Ident(ident) => {
+                self.bind_single_var_ident(ident, ty, modifier, is_top_level);
+            }
+            BindingTarget::Wildcard(_) => {}
+            BindingTarget::Tuple { elements, span } => {
+                self.bind_tuple_elements(elements, *span, ty, modifier, is_top_level);
+            }
+            BindingTarget::Object { .. } => {}
+        }
+    }
+
+    /// Binds a single identifier either onto an existing Pass-1 top-level symbol or as a new local symbol.
+    fn bind_single_var_ident(
+        &mut self,
+        ident: &'ast kyanos_ast::Ident,
+        ty: TyId,
+        modifier: VarModifier,
+        is_top_level: bool,
+    ) {
+        if is_top_level {
+            if let Some(sym_id) = self.module.span_symbol(ident.span) {
+                self.symbols.get_mut(sym_id).ty = Some(ty);
+                self.state.infer.track_symbol(sym_id);
+            }
+            return;
+        }
+        let binding = match modifier {
+            VarModifier::Let => BindingKind::Let,
+            VarModifier::Const => BindingKind::Const,
+        };
+        let sym = Symbol::new(
+            ident.as_str(),
+            SymbolKind::Variable {
+                binding,
+                is_global: false,
+            },
+            self.module.module_id,
+            self.file_id,
+            ident.span,
+            Visibility::ModulePrivate,
+        )
+        .with_ty(ty);
+        match self.symbols.declare(self.state.current_scope, sym) {
+            Ok(sym_id) => {
+                self.module.set_span_symbol(ident.span, sym_id);
+                self.state.infer.track_symbol(sym_id);
+            }
+            Err(err) => {
+                let prev = self.symbols.get(err.existing);
+                self.diagnostics.push(diagnostic::duplicate_definition(
+                    self.file_id,
+                    ident.span,
+                    ident.as_str(),
+                    prev.file_id,
+                    prev.span,
+                ));
+            }
+        }
+    }
+
+    /// Binds positional elements of a tuple destructuring pattern `[a, b, ...]` against `source_ty`.
+    fn bind_tuple_elements(
+        &mut self,
+        elements: &'ast [TuplePatternElement],
+        span: Span,
+        source_ty: TyId,
+        modifier: VarModifier,
+        is_top_level: bool,
+    ) {
+        let resolved = self.state.infer.resolve_shallow(self.types, source_ty);
+        let unwrapped = match self.types.get(resolved) {
+            Ty::Reference { elem, .. } => *elem,
+            _ => resolved,
+        };
+        let elem_tys: Option<Vec<TyId>> = match self.types.get(unwrapped) {
+            Ty::Tuple(elems) => Some(elems.clone()),
+            Ty::Error => None,
+            _ => {
+                let found = self.types.format_ty(resolved, self.symbols);
+                self.diagnostics.push(diagnostic::type_mismatch(
+                    self.file_id,
+                    span,
+                    &format!("tuple of {} element(s)", elements.len()),
+                    &found,
+                ));
+                None
+            }
+        };
+
+        let has_rest = elements.iter().any(|el| el.is_rest);
+        if has_rest {
+            for el in elements {
+                if el.is_rest {
+                    self.diagnostics.push(diagnostic::invalid_cast_or_operator(
+                        self.file_id,
+                        el.span,
+                        "Rest element `...` in tuple destructuring is not yet supported",
+                    ));
+                }
+            }
+        } else if let Some(ref tys) = elem_tys {
+            if tys.len() != elements.len() {
+                let found = self.types.format_ty(resolved, self.symbols);
+                self.diagnostics.push(diagnostic::type_mismatch(
+                    self.file_id,
+                    span,
+                    &format!("tuple of {} element(s)", elements.len()),
+                    &found,
+                ));
+            }
+        }
+
+        for (idx, el) in elements.iter().enumerate() {
+            let elem_ty = if el.is_rest {
+                self.types.error()
+            } else {
+                elem_tys
+                    .as_ref()
+                    .and_then(|tys| tys.get(idx).copied())
+                    .unwrap_or_else(|| self.types.error())
+            };
+            self.bind_destructuring_pattern(&el.pattern, elem_ty, modifier, is_top_level);
+        }
+    }
+
+    /// Recursively binds a pattern node inside a tuple destructuring target.
+    fn bind_destructuring_pattern(
+        &mut self,
+        pattern: &'ast Pattern,
+        ty: TyId,
+        modifier: VarModifier,
+        is_top_level: bool,
+    ) {
+        match &pattern.kind {
+            PatternKind::Wildcard | PatternKind::Error => {}
+            PatternKind::Var {
+                modifier: pat_mod,
+                name,
+            } => {
+                let eff_mod = pat_mod.unwrap_or(modifier);
+                self.bind_single_var_ident(name, ty, eff_mod, is_top_level);
+            }
+            PatternKind::Tuple(sub_elems) => {
+                self.bind_tuple_elements(sub_elems, pattern.span, ty, modifier, is_top_level);
+            }
+            _ => {
+                self.diagnostics.push(diagnostic::invalid_cast_or_operator(
+                    self.file_id,
+                    pattern.span,
+                    "Unsupported pattern in destructuring declaration",
+                ));
             }
         }
     }
