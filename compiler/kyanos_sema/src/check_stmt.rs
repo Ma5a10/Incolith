@@ -20,7 +20,7 @@ use kyanos_diag::{DiagnosticBag, FileId};
 use crate::collect::CollectedModule;
 use crate::diagnostic;
 use crate::infer::InferContext;
-use crate::model::{ModuleSema, SemanticModel};
+use crate::model::{CaptureInfo, ModuleSema, SemanticModel};
 use crate::prelude::PreludeSymbols;
 use crate::resolve::{resolve_type_in_scope, OwnerTypeCtx, ResolvedModule};
 use crate::subtype;
@@ -68,6 +68,16 @@ pub(crate) struct ActiveLabel {
     pub span: Span,
 }
 
+/// Tracks lexical captures collected while checking a single arrow-function body.
+#[derive(Debug, Default)]
+pub(crate) struct ClosureFrame {
+    pub body_scope: ScopeId,
+    pub captures: Vec<CaptureInfo>,
+    pub captured_locals: HashSet<SymbolId>,
+    pub captured_this: bool,
+    pub in_struct_method: bool,
+}
+
 pub(crate) struct FnCheckState {
     pub infer: InferContext,
     pub current_scope: ScopeId,
@@ -78,6 +88,7 @@ pub(crate) struct FnCheckState {
     pub labels: Vec<ActiveLabel>,
     pub in_default_arg: bool,
     pub forbidden_default_params: HashSet<String>,
+    pub closure_stack: Vec<ClosureFrame>,
 }
 
 impl FnCheckState {
@@ -93,7 +104,20 @@ impl FnCheckState {
             labels: Vec::new(),
             in_default_arg: false,
             forbidden_default_params: HashSet::new(),
+            closure_stack: Vec::new(),
         }
+    }
+
+    /// Returns `true` when currently checking inside at least one arrow function / closure.
+    #[inline]
+    pub fn in_closure(&self) -> bool {
+        !self.closure_stack.is_empty()
+    }
+
+    /// Returns `true` when currently checking inside a closure nested within a `struct` instance method.
+    #[inline]
+    pub fn in_struct_closure(&self) -> bool {
+        self.closure_stack.iter().any(|f| f.in_struct_method)
     }
 }
 
@@ -784,6 +808,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             labels: Vec::new(),
             in_default_arg: false,
             forbidden_default_params: HashSet::new(),
+            closure_stack: Vec::new(),
         };
 
         let existing_ty = self.symbols.get(field_id).ty;
@@ -847,6 +872,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             labels: Vec::new(),
             in_default_arg: false,
             forbidden_default_params: HashSet::new(),
+            closure_stack: Vec::new(),
         };
 
         // Check default parameter expressions in a progressive scope exposing only preceding
@@ -1045,6 +1071,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         self.state.infer.finalize(
             self.types,
             self.symbols,
+            self.prelude,
             self.module,
             self.diagnostics,
             self.file_id,
@@ -1872,6 +1899,30 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                             subtype::common_class_base(self.types, self.symbols, self.prelude, p, v)
                         {
                             Some(common)
+                        } else if self.state.infer.try_assign_with_inference(
+                            self.types,
+                            self.symbols,
+                            self.prelude,
+                            self.diagnostics,
+                            self.file_id,
+                            self.options.pointer_width,
+                            p,
+                            v,
+                            ret.span,
+                        ) {
+                            Some(v)
+                        } else if self.state.infer.try_assign_with_inference(
+                            self.types,
+                            self.symbols,
+                            self.prelude,
+                            self.diagnostics,
+                            self.file_id,
+                            self.options.pointer_width,
+                            v,
+                            p,
+                            ret.span,
+                        ) {
+                            Some(p)
                         } else if let Some(unified) = self.state.infer.unify(
                             self.types,
                             self.symbols,

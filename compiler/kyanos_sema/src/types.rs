@@ -701,6 +701,34 @@ impl TypeInterner {
         matches!(self.get(id), Ty::IntLiteral(_) | Ty::TypeVar(_))
     }
 
+    /// Returns `true` if `id` or any nested component type contains an unresolved inference variable.
+    pub fn contains_unresolved(&self, id: TyId) -> bool {
+        if id.is_dummy() {
+            return false;
+        }
+        match self.get(id) {
+            Ty::IntLiteral(_) | Ty::TypeVar(_) => true,
+            Ty::Pointer { elem, .. } | Ty::Reference { elem, .. } | Ty::FixedArray { elem, .. } => {
+                self.contains_unresolved(*elem)
+            }
+            Ty::Tuple(elems) => elems.iter().any(|&e| self.contains_unresolved(e)),
+            Ty::AnonymousStruct { fields, methods } => {
+                fields.iter().any(|f| self.contains_unresolved(f.ty))
+                    || methods.iter().any(|m| self.contains_unresolved(m.sig))
+            }
+            Ty::Function(func) => {
+                func.params.iter().any(|p| self.contains_unresolved(p.ty))
+                    || self.contains_unresolved(func.ret)
+                    || func
+                        .type_predicate
+                        .as_ref()
+                        .is_some_and(|p| self.contains_unresolved(p.target_ty))
+            }
+            Ty::Named { type_args, .. } => type_args.iter().any(|&a| self.contains_unresolved(a)),
+            Ty::Primitive(_) | Ty::TypeParam { .. } | Ty::SelfType | Ty::Error => false,
+        }
+    }
+
     /// Formats `id` into a human-readable type string using `symbols` for nominal names.
     pub fn format_ty(&self, id: TyId, symbols: &SymbolTable) -> String {
         if id.is_dummy() {

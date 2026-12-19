@@ -665,6 +665,21 @@ impl SymbolTable {
         &mut self.scopes[id.as_usize()]
     }
 
+    /// Returns `true` if `scope` equals `ancestor` or descends from `ancestor` via parent links.
+    pub fn is_scope_descendant(&self, scope: ScopeId, ancestor: ScopeId) -> bool {
+        if scope.is_dummy() || ancestor.is_dummy() {
+            return false;
+        }
+        let mut cursor = Some(scope);
+        while let Some(id) = cursor {
+            if id == ancestor {
+                return true;
+            }
+            cursor = self.scopes.get(id.as_usize()).and_then(|s| s.parent);
+        }
+        false
+    }
+
     /// Returns the total number of allocated symbols.
     #[inline]
     pub fn symbol_count(&self) -> usize {

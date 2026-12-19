@@ -6,6 +6,8 @@
 
 //! Local bidirectional type-inference solver with Union-Find `{integer}` constraint tracking.
 
+use std::collections::HashMap;
+
 use kyanos_ast::{NodeId, Span};
 use kyanos_diag::{DiagnosticBag, FileId};
 
@@ -51,6 +53,22 @@ enum InferNode {
     Resolved(TyId),
 }
 
+/// Deferred default type-parameter fallback entry applied at scope end if still unconstrained.
+#[derive(Debug, Clone)]
+pub struct DeferredTypeDefault {
+    pub type_params: Vec<SymbolId>,
+    pub arg_tys: Vec<TyId>,
+}
+
+/// Deferred generic bound validation entry checked after local inference completes.
+#[derive(Debug, Clone)]
+pub struct DeferredBoundCheck {
+    pub owner_name: String,
+    pub type_params: Vec<SymbolId>,
+    pub arg_tys: Vec<TyId>,
+    pub span: Span,
+}
+
 /// Per-function / per-initializer local inference state and Union-Find solver.
 #[derive(Debug, Default)]
 pub struct InferContext {
@@ -58,6 +76,9 @@ pub struct InferContext {
     var_ty_ids: Vec<TyId>,
     tracked_nodes: Vec<NodeId>,
     tracked_symbols: Vec<SymbolId>,
+    tracked_instantiations: Vec<NodeId>,
+    deferred_defaults: Vec<DeferredTypeDefault>,
+    deferred_bounds: Vec<DeferredBoundCheck>,
 }
 
 impl InferContext {
@@ -110,6 +131,42 @@ impl InferContext {
     pub fn track_symbol(&mut self, sym_id: SymbolId) {
         if !sym_id.is_dummy() {
             self.tracked_symbols.push(sym_id);
+        }
+    }
+
+    /// Registers a generic instantiation `NodeId` whose recorded type arguments should be finalized at scope end.
+    #[inline]
+    pub fn track_instantiation(&mut self, node_id: NodeId) {
+        if !node_id.is_dummy() {
+            self.tracked_instantiations.push(node_id);
+        }
+    }
+
+    /// Registers omitted generic type arguments so any still-unconstrained parameter falls back to its default type.
+    pub fn defer_type_defaults(&mut self, type_params: Vec<SymbolId>, arg_tys: Vec<TyId>) {
+        if !type_params.is_empty() && type_params.len() == arg_tys.len() {
+            self.deferred_defaults.push(DeferredTypeDefault {
+                type_params,
+                arg_tys,
+            });
+        }
+    }
+
+    /// Registers a generic constraint check to run once inference variables in `arg_tys` are finalized.
+    pub fn defer_bound_check(
+        &mut self,
+        owner_name: impl Into<String>,
+        type_params: Vec<SymbolId>,
+        arg_tys: Vec<TyId>,
+        span: Span,
+    ) {
+        if !type_params.is_empty() && !arg_tys.is_empty() {
+            self.deferred_bounds.push(DeferredBoundCheck {
+                owner_name: owner_name.into(),
+                type_params,
+                arg_tys,
+                span,
+            });
         }
     }
 
@@ -336,6 +393,51 @@ impl InferContext {
             }
         }
         None
+    }
+
+    /// Returns `true` if `ty` (or any nested component) contains an unresolved [`Ty::TypeVar`].
+    pub fn contains_unresolved_type_var(&mut self, types: &TypeInterner, ty: TyId) -> bool {
+        let resolved = self.resolve_shallow(types, ty);
+        if resolved.is_dummy() {
+            return false;
+        }
+        match types.get(resolved).clone() {
+            Ty::TypeVar(var) => {
+                let root = self.find(var);
+                matches!(self.nodes[root.as_usize()], InferNode::TypeVar { .. })
+            }
+            Ty::Pointer { elem, .. } | Ty::Reference { elem, .. } | Ty::FixedArray { elem, .. } => {
+                self.contains_unresolved_type_var(types, elem)
+            }
+            Ty::Tuple(elems) => elems
+                .into_iter()
+                .any(|e| self.contains_unresolved_type_var(types, e)),
+            Ty::Named { type_args, .. } => type_args
+                .into_iter()
+                .any(|a| self.contains_unresolved_type_var(types, a)),
+            Ty::AnonymousStruct { fields, methods } => {
+                fields
+                    .into_iter()
+                    .any(|f| self.contains_unresolved_type_var(types, f.ty))
+                    || methods
+                        .into_iter()
+                        .any(|m| self.contains_unresolved_type_var(types, m.sig))
+            }
+            Ty::Function(func) => {
+                func.params
+                    .into_iter()
+                    .any(|p| self.contains_unresolved_type_var(types, p.ty))
+                    || self.contains_unresolved_type_var(types, func.ret)
+                    || func
+                        .type_predicate
+                        .is_some_and(|p| self.contains_unresolved_type_var(types, p.target_ty))
+            }
+            Ty::IntLiteral(_)
+            | Ty::Primitive(_)
+            | Ty::TypeParam { .. }
+            | Ty::SelfType
+            | Ty::Error => false,
+        }
     }
 
     /// Constrains `ty` to be an integer type, promoting `{integer}` / `?T` to `MustBeInt`.
@@ -874,7 +976,7 @@ impl InferContext {
     ///    `Span<T> -> ReadonlySpan<T>`, `Map<K, V> -> ReadonlyMap<K, V>`): checks nominal view
     ///    compatibility while unifying invariant type arguments across the pair.
     #[allow(clippy::too_many_arguments)]
-    fn try_assign_with_inference(
+    pub(crate) fn try_assign_with_inference(
         &mut self,
         types: &mut TypeInterner,
         symbols: &SymbolTable,
@@ -988,20 +1090,281 @@ impl InferContext {
                     .is_some()
                 })
             }
+            // Class inheritance upcast when ancestor type arguments still contain inference variables.
+            (
+                Ty::Named {
+                    symbol: sub_sym,
+                    type_args: sub_args,
+                },
+                Ty::Named {
+                    symbol: base_sym,
+                    type_args: base_args,
+                },
+            ) if sub_sym != base_sym
+                && matches!(symbols.get(sub_sym).kind, SymbolKind::Class { .. })
+                && matches!(symbols.get(base_sym).kind, SymbolKind::Class { .. }) =>
+            {
+                let ancestors =
+                    subtype::collect_class_ancestors_mut(types, symbols, sub_sym, &sub_args);
+                let Some((_, anc_args)) = ancestors.into_iter().find(|(sym, _)| *sym == base_sym)
+                else {
+                    return false;
+                };
+                anc_args.len() == base_args.len()
+                    && anc_args.iter().zip(base_args.iter()).all(|(&a, &b)| {
+                        self.unify(
+                            types,
+                            symbols,
+                            diagnostics,
+                            file_id,
+                            pointer_width,
+                            a,
+                            b,
+                            span,
+                        )
+                        .is_some()
+                    })
+            }
+            // Function subtyping when parameter/return types contain unresolved inference variables.
+            (Ty::Function(fa), Ty::Function(fb))
+                if fa.type_param_count == fb.type_param_count
+                    && fa.is_variadic == fb.is_variadic =>
+            {
+                self.try_assign_fn_with_inference(
+                    types,
+                    symbols,
+                    prelude,
+                    diagnostics,
+                    file_id,
+                    pointer_width,
+                    &fa,
+                    &fb,
+                    span,
+                )
+            }
             _ => false,
         }
     }
 
+    /// Checks directional function assignability (`sub_fn <: base_fn`) while allowing unresolved
+    /// inference variables (`TypeVar` / `{integer}`) on either side to be constrained or unified.
+    ///
+    /// Mirrors `subtype::is_function_subtype` for cases where concrete subtyping cannot yet decide
+    /// (for example, instantiating a generic function value against a callback slot like
+    /// `(item: int) => ?U`):
+    /// 1. **Return type (covariant) & strict `() => void`**: When `base_fn.ret` is `void`, only
+    ///    `void`, `never`, `Error`, or an unresolved `TypeVar` (bound to `void`) is accepted;
+    ///    concrete non-`void` returns and `{integer}` literals are rejected instead of discarded.
+    ///    Otherwise checks `sub_ret <: base_fn.ret` via assignability, directional inference, or
+    ///    unification.
+    /// 2. **Type predicate**: If `base_fn` declares a `param is T` predicate, `sub_fn` must declare
+    ///    one for the same `param_index` with a compatible or unifiable `target_ty`.
+    /// 3. **Arity & parameters (contravariant)**: Splits trailing rest parameters (`...args: T[]`),
+    ///    requires `sub_min_req <= base_min_req`, ensures an optional parameter in `base_fn` is not
+    ///    matched to a required one in `sub_fn`, and checks `expected_arg <: actual_param` across
+    ///    overlapping fixed and rest positions.
+    ///
+    /// Note: Unification mutates the Union-Find table in place as positions are checked, so a
+    /// `false` return may leave partial bindings; callers treat failure as a type mismatch error.
+    #[allow(clippy::too_many_arguments)]
+    fn try_assign_fn_with_inference(
+        &mut self,
+        types: &mut TypeInterner,
+        symbols: &SymbolTable,
+        prelude: &PreludeSymbols,
+        diagnostics: &mut DiagnosticBag,
+        file_id: FileId,
+        pointer_width: PointerWidth,
+        sub_fn: &FunctionTy,
+        base_fn: &FunctionTy,
+        span: Span,
+    ) -> bool {
+        // 1. Return type check (covariant), enforcing strict `() => void` semantics.
+        let sub_ret = self.resolve_shallow(types, sub_fn.ret);
+        if base_fn.ret == types.void() {
+            if self.is_type_var(types, sub_ret).is_some() {
+                if self
+                    .unify(
+                        types,
+                        symbols,
+                        diagnostics,
+                        file_id,
+                        pointer_width,
+                        sub_ret,
+                        types.void(),
+                        span,
+                    )
+                    .is_none()
+                {
+                    return false;
+                }
+            } else if sub_ret != types.void()
+                && sub_ret != types.never()
+                && !types.is_error(sub_ret)
+            {
+                return false;
+            }
+        } else if !subtype::is_assignable(types, symbols, prelude, sub_ret, base_fn.ret)
+            && !self.try_assign_with_inference(
+                types,
+                symbols,
+                prelude,
+                diagnostics,
+                file_id,
+                pointer_width,
+                sub_ret,
+                base_fn.ret,
+                span,
+            )
+            && self
+                .unify(
+                    types,
+                    symbols,
+                    diagnostics,
+                    file_id,
+                    pointer_width,
+                    sub_ret,
+                    base_fn.ret,
+                    span,
+                )
+                .is_none()
+        {
+            return false;
+        }
+
+        // 2. User-defined type predicate compatibility (`param is TargetTy`).
+        if let Some(base_pred) = &base_fn.type_predicate {
+            let Some(sub_pred) = &sub_fn.type_predicate else {
+                return false;
+            };
+            if sub_pred.param_index != base_pred.param_index
+                || (!subtype::is_assignable(
+                    types,
+                    symbols,
+                    prelude,
+                    sub_pred.target_ty,
+                    base_pred.target_ty,
+                ) && self
+                    .unify(
+                        types,
+                        symbols,
+                        diagnostics,
+                        file_id,
+                        pointer_width,
+                        sub_pred.target_ty,
+                        base_pred.target_ty,
+                        span,
+                    )
+                    .is_none())
+            {
+                return false;
+            }
+        }
+
+        // 3. Split optional trailing rest parameters and verify minimum required arity.
+        let sub_rest = sub_fn.params.last().filter(|p| p.is_rest);
+        let sub_fixed = if sub_rest.is_some() {
+            &sub_fn.params[..sub_fn.params.len() - 1]
+        } else {
+            sub_fn.params.as_slice()
+        };
+        let base_rest = base_fn.params.last().filter(|p| p.is_rest);
+        let base_fixed = if base_rest.is_some() {
+            &base_fn.params[..base_fn.params.len() - 1]
+        } else {
+            base_fn.params.as_slice()
+        };
+
+        let sub_min_req = sub_fixed.iter().filter(|p| !p.is_optional).count();
+        let base_min_req = base_fixed.iter().filter(|p| !p.is_optional).count();
+        if sub_min_req > base_min_req {
+            return false;
+        }
+
+        let sub_rest_elem = sub_rest.map(|r| prelude.as_array(types, r.ty).unwrap_or(r.ty));
+        let base_rest_elem = base_rest.map(|r| prelude.as_array(types, r.ty).unwrap_or(r.ty));
+
+        // Contravariant parameter check helper: `expected_arg` (from `base_fn`) must fit `actual_param` (in `sub_fn`).
+        let check_param_pair = |this: &mut Self,
+                                types: &mut TypeInterner,
+                                diagnostics: &mut DiagnosticBag,
+                                expected_arg: TyId,
+                                actual_param: TyId|
+         -> bool {
+            subtype::is_assignable(types, symbols, prelude, expected_arg, actual_param)
+                || this.try_assign_with_inference(
+                    types,
+                    symbols,
+                    prelude,
+                    diagnostics,
+                    file_id,
+                    pointer_width,
+                    expected_arg,
+                    actual_param,
+                    span,
+                )
+                || this
+                    .unify(
+                        types,
+                        symbols,
+                        diagnostics,
+                        file_id,
+                        pointer_width,
+                        expected_arg,
+                        actual_param,
+                        span,
+                    )
+                    .is_some()
+        };
+
+        // 4. Match `base_fn`'s fixed parameters against `sub_fn`'s fixed or rest parameters.
+        for (idx, b_param) in base_fixed.iter().enumerate() {
+            if let Some(s_param) = sub_fixed.get(idx) {
+                if b_param.is_optional && !s_param.is_optional {
+                    return false;
+                }
+                if !check_param_pair(self, types, diagnostics, b_param.ty, s_param.ty) {
+                    return false;
+                }
+            } else if let Some(s_elem) = sub_rest_elem {
+                if !check_param_pair(self, types, diagnostics, b_param.ty, s_elem) {
+                    return false;
+                }
+            }
+        }
+
+        // 5. Match `base_fn`'s rest element against any extra optional fixed params or rest param in `sub_fn`.
+        if let Some(b_elem) = base_rest_elem {
+            for s_param in sub_fixed.iter().skip(base_fixed.len()) {
+                if !s_param.is_optional
+                    || !check_param_pair(self, types, diagnostics, b_elem, s_param.ty)
+                {
+                    return false;
+                }
+            }
+            if let Some(s_elem) = sub_rest_elem {
+                if !check_param_pair(self, types, diagnostics, b_elem, s_elem) {
+                    return false;
+                }
+            }
+        }
+
+        true
+    }
+
     /// Finalizes all remaining inference variables at scope end and rewrites tracked side-table entries.
+    #[allow(clippy::too_many_arguments)]
     pub fn finalize(
         &mut self,
         types: &mut TypeInterner,
         symbols: &mut SymbolTable,
+        prelude: &PreludeSymbols,
         module: &mut ModuleSema,
         diagnostics: &mut DiagnosticBag,
         file_id: FileId,
         pointer_width: PointerWidth,
     ) {
+        // 1. Default unconstrained `{integer}` inference variables (`AnyNumeric -> double`, `MustBeInt -> int`).
         for idx in 0..self.nodes.len() {
             let node = self.nodes[idx].clone();
             match node {
@@ -1030,18 +1393,55 @@ impl InferContext {
                     }
                     self.nodes[idx] = InferNode::Resolved(types.i32());
                 }
-                InferNode::TypeVar { span } => {
-                    diagnostics.push(diagnostic::cannot_infer_without_context(
-                        file_id,
-                        span,
-                        "Cannot infer type without an initializer or explicit type annotation",
-                    ));
-                    self.nodes[idx] = InferNode::Resolved(types.error());
-                }
-                InferNode::Link(_) | InferNode::Resolved(_) => {}
+                InferNode::TypeVar { .. } | InferNode::Link(_) | InferNode::Resolved(_) => {}
             }
         }
 
+        // 2. Apply omitted generic type parameter defaults to still-unconstrained `?T` variables.
+        let deferred_defaults = std::mem::take(&mut self.deferred_defaults);
+        for entry in deferred_defaults {
+            let mut resolved_so_far = Vec::with_capacity(entry.type_params.len());
+            for (idx, (&tp_id, &raw_arg)) in entry
+                .type_params
+                .iter()
+                .zip(entry.arg_tys.iter())
+                .enumerate()
+            {
+                let resolved_arg = self.resolve_deep(types, raw_arg);
+                if let Some(root) = self.is_type_var(types, resolved_arg) {
+                    let def_opt = match symbols.get(tp_id).kind {
+                        SymbolKind::TypeParam { default, .. } => default,
+                        _ => None,
+                    };
+                    if let Some(def_ty) = def_opt {
+                        let mut subst = HashMap::with_capacity(idx);
+                        for (prev_idx, &prev_ty) in resolved_so_far.iter().enumerate() {
+                            subst.insert(entry.type_params[prev_idx], prev_ty);
+                        }
+                        let instantiated_def =
+                            crate::resolve::substitute_type(types, def_ty, &subst);
+                        self.nodes[root.as_usize()] = InferNode::Resolved(instantiated_def);
+                        resolved_so_far.push(instantiated_def);
+                        continue;
+                    }
+                }
+                resolved_so_far.push(resolved_arg);
+            }
+        }
+
+        // 3. Report any remaining unconstrained `?T` variables and resolve them to `Ty::Error`.
+        for idx in 0..self.nodes.len() {
+            if let InferNode::TypeVar { span } = self.nodes[idx] {
+                diagnostics.push(diagnostic::cannot_infer_without_context(
+                    file_id,
+                    span,
+                    "Cannot infer type without an initializer or explicit type annotation",
+                ));
+                self.nodes[idx] = InferNode::Resolved(types.error());
+            }
+        }
+
+        // 4. Rewrite tracked node types, symbol types, and generic instantiations to finalized `TyId`s.
         let node_ids = std::mem::take(&mut self.tracked_nodes);
         for nid in node_ids {
             if let Some(ty) = module.node_type(nid) {
@@ -1056,6 +1456,38 @@ impl InferContext {
                 let resolved = self.resolve_deep(types, ty);
                 symbols.get_mut(sid).ty = Some(resolved);
             }
+        }
+
+        let inst_ids = std::mem::take(&mut self.tracked_instantiations);
+        for nid in inst_ids {
+            if let Some(args) = module.generic_instantiation(nid).map(|s| s.to_vec()) {
+                let resolved_args: Vec<TyId> = args
+                    .into_iter()
+                    .map(|a| self.resolve_deep(types, a))
+                    .collect();
+                module.set_generic_instantiation(nid, resolved_args);
+            }
+        }
+
+        // 5. Validate deferred generic bounds now that all inferred type arguments are finalized.
+        let deferred_bounds = std::mem::take(&mut self.deferred_bounds);
+        for check in deferred_bounds {
+            let resolved_args: Vec<TyId> = check
+                .arg_tys
+                .into_iter()
+                .map(|a| self.resolve_deep(types, a))
+                .collect();
+            subtype::check_generic_bounds(
+                types,
+                symbols,
+                prelude,
+                diagnostics,
+                file_id,
+                &check.owner_name,
+                &check.type_params,
+                &resolved_args,
+                check.span,
+            );
         }
     }
 

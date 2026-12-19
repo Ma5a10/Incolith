@@ -9,15 +9,15 @@
 use std::collections::{HashMap, HashSet};
 
 use kyanos_ast::{
-    Argument, ArrayElement, AssignOp, BinaryOp, BindingTarget, Expr, ExprKind, LiteralKind,
-    MemberProperty, NodeId, ObjectMember, ObjectMethod, PostfixUnaryOp, PrefixUnaryOp,
-    PropertyName, ReturnType, SizeofTarget, Span, StructFieldInit, StructInstantiationExpr,
-    TemplateStringPart,
+    Argument, ArrayElement, ArrowBody, ArrowFunctionExpr, AssignOp, BinaryOp, BindingTarget, Expr,
+    ExprKind, LiteralKind, MemberProperty, NodeId, ObjectMember, ObjectMethod, PostfixUnaryOp,
+    PrefixUnaryOp, PropertyName, ReturnType, SizeofTarget, Span, StructFieldInit,
+    StructInstantiationExpr, TemplateStringPart,
 };
 
-use crate::check_stmt::{OwnerTypeInfo, Pass3Checker, ReturnMode};
+use crate::check_stmt::{ClosureFrame, OwnerTypeInfo, Pass3Checker, ReturnMode};
 use crate::diagnostic;
-use crate::model::Resolution;
+use crate::model::{CaptureInfo, CaptureMode, CaptureTarget, Resolution};
 use crate::resolve::{
     eval_const_int_in_scope, int_range, resolve_type_args_in_scope, substitute_type, ConstEvalError,
 };
@@ -44,6 +44,19 @@ enum MemberAccessOutcome {
     AnonField { idx: usize, ty: TyId },
     AnonMethod { idx: usize, ty: TyId },
     MapKey { val_ty: TyId },
+}
+
+enum CallArgExpect {
+    Exact(TyId),
+    Array(TyId),
+    QuestionOpt(TyId, TyId),
+    ExtraSynth,
+}
+
+struct CalleeResolution {
+    ty: TyId,
+    type_params: Vec<SymbolId>,
+    name: String,
 }
 
 impl<'a, 'ast> Pass3Checker<'a, 'ast> {
@@ -86,13 +99,127 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             }
         }
 
-        if let Some(inner_ty) = self.prelude.as_option(self.types, expected) {
-            if let Some(opt_res) = self.try_check_option_variant(expr, expected, inner_ty) {
-                return opt_res;
-            }
-        }
-
         match &expr.kind {
+            ExprKind::Ident(ident) => {
+                let found = self.check_ident(expr, ident, Some(expected));
+                self.record_node_type(expr.id, found);
+                self.state.infer.check_assignable(
+                    self.types,
+                    self.symbols,
+                    self.prelude,
+                    self.diagnostics,
+                    self.file_id,
+                    self.options.pointer_width,
+                    found,
+                    expected,
+                    expr.span,
+                );
+                self.state.infer.resolve_shallow(self.types, found)
+            }
+            ExprKind::Member {
+                target,
+                property,
+                is_optional: false,
+            } => {
+                let found = self.check_member(expr, target, property, Some(expected));
+                self.record_node_type(expr.id, found);
+                self.state.infer.check_assignable(
+                    self.types,
+                    self.symbols,
+                    self.prelude,
+                    self.diagnostics,
+                    self.file_id,
+                    self.options.pointer_width,
+                    found,
+                    expected,
+                    expr.span,
+                );
+                self.state.infer.resolve_shallow(self.types, found)
+            }
+            ExprKind::Call {
+                callee,
+                type_arguments,
+                args,
+            } => {
+                let found = self.check_call(
+                    expr,
+                    callee,
+                    type_arguments.as_deref(),
+                    args,
+                    Some(expected),
+                );
+                self.record_node_type(expr.id, found);
+                self.state.infer.check_assignable(
+                    self.types,
+                    self.symbols,
+                    self.prelude,
+                    self.diagnostics,
+                    self.file_id,
+                    self.options.pointer_width,
+                    found,
+                    expected,
+                    expr.span,
+                );
+                self.state.infer.resolve_shallow(self.types, found)
+            }
+            ExprKind::New {
+                callee,
+                type_arguments,
+                args,
+            } => {
+                let found = self.check_new(
+                    expr,
+                    callee,
+                    type_arguments.as_deref(),
+                    args.as_deref(),
+                    Some(expected),
+                );
+                self.record_node_type(expr.id, found);
+                self.state.infer.check_assignable(
+                    self.types,
+                    self.symbols,
+                    self.prelude,
+                    self.diagnostics,
+                    self.file_id,
+                    self.options.pointer_width,
+                    found,
+                    expected,
+                    expr.span,
+                );
+                self.state.infer.resolve_shallow(self.types, found)
+            }
+            ExprKind::StructInstantiation(si) => {
+                let found = self.check_struct_instantiation(expr, si, Some(expected));
+                self.record_node_type(expr.id, found);
+                self.state.infer.check_assignable(
+                    self.types,
+                    self.symbols,
+                    self.prelude,
+                    self.diagnostics,
+                    self.file_id,
+                    self.options.pointer_width,
+                    found,
+                    expected,
+                    expr.span,
+                );
+                self.state.infer.resolve_shallow(self.types, found)
+            }
+            ExprKind::ArrowFunction(arrow) => {
+                let found = self.check_arrow_function(expr, arrow, Some(expected));
+                self.record_node_type(expr.id, found);
+                self.state.infer.check_assignable(
+                    self.types,
+                    self.symbols,
+                    self.prelude,
+                    self.diagnostics,
+                    self.file_id,
+                    self.options.pointer_width,
+                    found,
+                    expected,
+                    expr.span,
+                );
+                self.state.infer.resolve_shallow(self.types, found)
+            }
             ExprKind::Literal(lit) => match &lit.kind {
                 LiteralKind::Integer(int_lit) => {
                     let lit_ty = self.state.infer.fresh_int_literal(
@@ -266,7 +393,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 }
                 LiteralKind::BigInt(_) => self.types.error(),
             },
-            ExprKind::Ident(ident) => self.synth_ident(expr, ident),
+            ExprKind::Ident(ident) => self.check_ident(expr, ident, None),
             ExprKind::This => {
                 if self.state.in_default_arg {
                     self.diagnostics.push(diagnostic::invalid_self_or_super(
@@ -284,6 +411,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                         ));
                         self.types.error()
                     } else {
+                        self.record_this_capture(expr.span);
                         owner.self_ty
                     }
                 } else {
@@ -318,7 +446,8 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             }
             ExprKind::Array(elems) => self.check_array_literal(expr, elems, None),
             ExprKind::Object(members) => self.check_object_literal(expr, members, None),
-            ExprKind::StructInstantiation(si) => self.synth_struct_instantiation(expr, si),
+            ExprKind::StructInstantiation(si) => self.check_struct_instantiation(expr, si, None),
+            ExprKind::ArrowFunction(arrow) => self.check_arrow_function(expr, arrow, None),
             ExprKind::TemplateString(parts) => self.synth_template_string(parts),
             ExprKind::UnaryPrefix { op, target } => self.synth_unary_prefix(expr, *op, target),
             ExprKind::UnaryPostfix { op, target } => self.synth_unary_postfix(expr, *op, target),
@@ -360,7 +489,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 if *is_optional {
                     self.types.error()
                 } else {
-                    self.synth_member(expr, target, property)
+                    self.check_member(expr, target, property, None)
                 }
             }
             ExprKind::Index {
@@ -378,28 +507,38 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 callee,
                 type_arguments,
                 args,
-            } => self.synth_call(expr, callee, type_arguments.as_deref(), args),
+            } => self.check_call(expr, callee, type_arguments.as_deref(), args, None),
             ExprKind::New {
                 callee,
                 type_arguments,
                 args,
-            } => self.synth_new(expr, callee, type_arguments.as_deref(), args.as_deref()),
+            } => self.check_new(
+                expr,
+                callee,
+                type_arguments.as_deref(),
+                args.as_deref(),
+                None,
+            ),
             ExprKind::Unsafe(block) => {
                 self.check_block_stmts(block, true);
                 self.types.void()
             }
-            // Phase 4-5 constructs: skip silently with `Ty::Error` so no false diagnostics appear.
-            ExprKind::ArrowFunction(_)
-            | ExprKind::Switch { .. }
-            | ExprKind::PredefinedTypeMember { .. }
-            | ExprKind::Error => self.types.error(),
+            // Phase 5 constructs: skip silently with `Ty::Error` so no false diagnostics appear.
+            ExprKind::Switch { .. } | ExprKind::PredefinedTypeMember { .. } | ExprKind::Error => {
+                self.types.error()
+            }
         };
 
         self.record_node_type(expr.id, ty)
     }
 
-    /// Resolves a standalone identifier expression and triggers on-demand inference if needed.
-    fn synth_ident(&mut self, expr: &'ast Expr, ident: &kyanos_ast::Ident) -> TyId {
+    /// Resolves a standalone identifier expression with optional contextual type `expected`.
+    fn check_ident(
+        &mut self,
+        expr: &'ast Expr,
+        ident: &kyanos_ast::Ident,
+        expected: Option<TyId>,
+    ) -> TyId {
         if let Some(err_ty) = self.check_forbidden_default_param_ident(ident) {
             self.module.set_resolution(expr.id, Resolution::Error);
             return err_ty;
@@ -418,10 +557,10 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         };
 
         self.module.set_span_symbol(ident.span, sym_id);
-        self.resolve_value_symbol_ty(expr.id, sym_id, ident.span, ident.as_str(), true)
+        self.resolve_value_symbol_ty(expr.id, sym_id, ident.span, ident.as_str(), true, expected)
     }
 
-    /// Resolves the value type of `sym_id`, rejecting type-only declarations used as value expressions.
+    /// Resolves the value type of `sym_id`, handling unit enum variants, generic function values, and captures.
     fn resolve_value_symbol_ty(
         &mut self,
         node_id: NodeId,
@@ -429,35 +568,60 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         span: Span,
         name: &str,
         record_resolution: bool,
+        expected: Option<TyId>,
     ) -> TyId {
         let kind = self.symbols.get(sym_id).kind.clone();
         match kind {
-            SymbolKind::EnumVariant { .. } => {
+            SymbolKind::EnumVariant { payload_types, .. } => {
                 if record_resolution {
                     self.module
                         .set_resolution(node_id, Resolution::EnumVariant(sym_id));
                 }
-                self.symbols
-                    .get(sym_id)
-                    .ty
-                    .unwrap_or_else(|| self.types.error())
+                if !payload_types.is_empty() {
+                    self.diagnostics.push(diagnostic::argument_count_mismatch(
+                        self.file_id,
+                        span,
+                        format!(
+                            "Enum variant `{}` requires {} argument(s)",
+                            name,
+                            payload_types.len()
+                        ),
+                    ));
+                    return self.types.error();
+                }
+                self.instantiate_enum_variant(node_id, sym_id, None, expected, span)
             }
-            SymbolKind::Function { .. } => {
+            SymbolKind::Function { type_params, .. } => {
                 if record_resolution {
                     self.module
                         .set_resolution(node_id, Resolution::Symbol(sym_id));
                 }
                 self.ensure_fn_return_resolved(sym_id, span);
-                self.symbols
+                let raw_ty = self
+                    .symbols
                     .get(sym_id)
                     .ty
-                    .unwrap_or_else(|| self.types.error())
+                    .unwrap_or_else(|| self.types.error());
+                if type_params.is_empty() {
+                    raw_ty
+                } else {
+                    self.instantiate_generic_fn_value(
+                        node_id,
+                        sym_id,
+                        name,
+                        &type_params,
+                        raw_ty,
+                        expected,
+                        span,
+                    )
+                }
             }
             SymbolKind::Variable { .. } | SymbolKind::ExternVar { .. } => {
                 if record_resolution {
                     self.module
                         .set_resolution(node_id, Resolution::Symbol(sym_id));
                 }
+                self.record_local_capture(sym_id, span);
                 let ty = self.ensure_var_or_field_typed(sym_id, span);
                 self.state.infer.resolve_shallow(self.types, ty)
             }
@@ -1247,7 +1411,17 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             }
             ExprKind::This => {
                 if is_root {
-                    Err(LvalueError::NotAssignable)
+                    if addressable_only && self.state.in_struct_closure() {
+                        Err(LvalueError::Immutable(
+                            "Cannot take mutable reference to `this` inside a closure in a `struct` method",
+                        ))
+                    } else {
+                        Err(LvalueError::NotAssignable)
+                    }
+                } else if self.state.in_struct_closure() {
+                    Err(LvalueError::Immutable(
+                        "Cannot mutate `this` inside a closure in a `struct` method; `this` is captured as an immutable snapshot",
+                    ))
                 } else {
                     Ok(true)
                 }
@@ -1375,11 +1549,12 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                         owner: field_owner,
                         ..
                     } => {
-                        let in_ctor_on_this = self.state.owner_type.is_some_and(|o| {
-                            o.is_constructor
-                                && o.owner_sym == *field_owner
-                                && matches!(unwrap_parens(recv).kind, ExprKind::This)
-                        });
+                        let in_ctor_on_this = !self.state.in_closure()
+                            && self.state.owner_type.is_some_and(|o| {
+                                o.is_constructor
+                                    && o.owner_sym == *field_owner
+                                    && matches!(unwrap_parens(recv).kind, ExprKind::This)
+                            });
                         if *is_readonly && !in_ctor_on_this {
                             return Err(LvalueError::Immutable(
                                 "Cannot assign to a `readonly` field outside the constructor",
@@ -1718,15 +1893,81 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
     }
 
     /// Resolves and checks a member access `target.property` (static, enum, nominal, anonymous struct, or map key).
-    fn synth_member(
+    fn check_member(
         &mut self,
         expr: &'ast Expr,
         target: &'ast Expr,
         property: &MemberProperty,
+        expected: Option<TyId>,
     ) -> TyId {
+        // Handle `Enum.UnitVariant` with optional contextual inference before general static lookup.
+        if let ExprKind::Ident(enum_id_ast) = &target.kind {
+            if self
+                .check_forbidden_default_param_ident(enum_id_ast)
+                .is_none()
+            {
+                if let Some(enum_sym) = self
+                    .symbols
+                    .lookup(self.state.current_scope, enum_id_ast.as_str())
+                {
+                    if matches!(self.symbols.get(enum_sym).kind, SymbolKind::Enum { .. }) {
+                        let v_name = member_prop_name(property);
+                        if let Some(v_sym) = self.symbols.lookup_member(enum_sym, v_name) {
+                            if let SymbolKind::EnumVariant { payload_types, .. } =
+                                self.symbols.get(v_sym).kind.clone()
+                            {
+                                self.module
+                                    .set_resolution(target.id, Resolution::Symbol(enum_sym));
+                                self.module.set_span_symbol(enum_id_ast.span, enum_sym);
+                                self.module
+                                    .set_resolution(expr.id, Resolution::EnumVariant(v_sym));
+                                self.module.set_span_symbol(property.span(), v_sym);
+                                if !payload_types.is_empty() {
+                                    self.diagnostics.push(diagnostic::argument_count_mismatch(
+                                        self.file_id,
+                                        expr.span,
+                                        format!(
+                                            "Enum variant `{}.{}` requires {} argument(s)",
+                                            enum_id_ast.as_str(),
+                                            v_name,
+                                            payload_types.len()
+                                        ),
+                                    ));
+                                    let err_ty = self.types.error();
+                                    self.record_node_type(target.id, err_ty);
+                                    return err_ty;
+                                }
+                                let inst_ty = self.instantiate_enum_variant(
+                                    expr.id, v_sym, None, expected, expr.span,
+                                );
+                                self.record_node_type(target.id, inst_ty);
+                                return inst_ty;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         match self.resolve_member_access(expr, target, property) {
             Some(MemberAccessOutcome::Nominal(access)) => {
-                self.finish_member_synth(expr, property, access)
+                let member_sym = access.resolved.symbol;
+                let member_ty = self.finish_member_synth(expr, property, access);
+                if let SymbolKind::Method { type_params, .. } = &self.symbols.get(member_sym).kind {
+                    if !type_params.is_empty() {
+                        self.diagnostics
+                            .push(diagnostic::cannot_infer_without_context(
+                                self.file_id,
+                                expr.span,
+                                format!(
+                                    "Cannot reference generic method `{}` without calling it",
+                                    member_prop_name(property)
+                                ),
+                            ));
+                        return self.types.error();
+                    }
+                }
+                member_ty
             }
             Some(MemberAccessOutcome::AnonField { idx, ty }) => {
                 self.module
@@ -1893,6 +2134,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 ));
                 return None;
             };
+            self.record_this_capture(target.span);
             self.record_node_type(target.id, base_ty);
             let Some(found) = subtype::lookup_instance_member(
                 self.types,
@@ -2354,72 +2596,31 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
     }
 
     /// Type-checks a call expression (`super(...)`, enum variant constructor, or function/method call).
-    fn synth_call(
+    fn check_call(
         &mut self,
         expr: &'ast Expr,
         callee: &'ast Expr,
         type_arguments: Option<&'ast kyanos_ast::TypeArguments>,
         args: &'ast [Argument],
+        expected: Option<TyId>,
     ) -> TyId {
         // 1. `super(...)` constructor chaining call.
-        if matches!(callee.kind, ExprKind::Super) {
+        if matches!(unwrap_parens(callee).kind, ExprKind::Super) {
             return self.check_super_ctor_call(expr, callee, args);
         }
 
-        // 2. Enum variant payload construction `Enum.Variant(args...)`.
-        if let ExprKind::Member {
-            target,
-            property,
-            is_optional: false,
-        } = &callee.kind
+        // 2. Enum variant payload construction `Variant(args...)` or `Enum.Variant(args...)`.
+        if let Some(enum_res) =
+            self.try_check_enum_variant_call(expr, callee, type_arguments, args, expected)
         {
-            if let ExprKind::Ident(enum_id_ast) = &target.kind {
-                if let Some(enum_sym) = self
-                    .symbols
-                    .lookup(self.state.current_scope, enum_id_ast.as_str())
-                {
-                    if matches!(self.symbols.get(enum_sym).kind, SymbolKind::Enum { .. }) {
-                        let v_name = member_prop_name(property);
-                        if let Some(v_sym) = self.symbols.lookup_member(enum_sym, v_name) {
-                            if let SymbolKind::EnumVariant { payload_types, .. } =
-                                self.symbols.get(v_sym).kind.clone()
-                            {
-                                self.module
-                                    .set_resolution(callee.id, Resolution::EnumVariant(v_sym));
-                                self.module.set_span_symbol(property.span(), v_sym);
-                                let enum_ty = self
-                                    .symbols
-                                    .get(enum_sym)
-                                    .ty
-                                    .unwrap_or_else(|| self.types.error());
-                                self.record_node_type(target.id, enum_ty);
-                                self.record_node_type(callee.id, enum_ty);
-                                if args.len() != payload_types.len() {
-                                    self.diagnostics.push(diagnostic::argument_count_mismatch(
-                                        self.file_id,
-                                        expr.span,
-                                        format!(
-                                            "Variant `{}.{}` expects {} argument(s), got {}",
-                                            enum_id_ast.as_str(),
-                                            v_name,
-                                            payload_types.len(),
-                                            args.len()
-                                        ),
-                                    ));
-                                }
-                                for (arg, &(_, p_ty)) in args.iter().zip(payload_types.iter()) {
-                                    self.check_expr(&arg.expr, p_ty);
-                                }
-                                return enum_ty;
-                            }
-                        }
-                    }
-                }
-            }
+            return enum_res;
         }
 
-        let callee_raw = self.synth_expr(callee);
-        let callee_ty = self.state.infer.resolve_shallow(self.types, callee_raw);
+        let resolved_callee = self.synth_callee_for_call(callee);
+        let callee_ty = self
+            .state
+            .infer
+            .resolve_shallow(self.types, resolved_callee.ty);
         if self.types.is_error(callee_ty) {
             for arg in args {
                 self.synth_expr(&arg.expr);
@@ -2440,30 +2641,73 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             return self.types.error();
         };
 
-        // Substitute explicit `<T, ...>` type arguments if provided on a generic callee.
-        if let Some(ta) = type_arguments {
-            let resolved_targs: Vec<TyId> =
-                ta.args.iter().map(|t| self.resolve_ast_type(t)).collect();
-            self.module
-                .set_generic_instantiation(expr.id, resolved_targs.clone());
-            if let Some(Resolution::Symbol(sym_id) | Resolution::Member(sym_id)) =
-                self.module.resolution(callee.id)
-            {
-                let tps = match &self.symbols.get(sym_id).kind {
-                    SymbolKind::Function { type_params, .. }
-                    | SymbolKind::Method { type_params, .. } => type_params.clone(),
-                    _ => Vec::new(),
-                };
-                if !tps.is_empty() && tps.len() == resolved_targs.len() {
-                    let mut subst = std::collections::HashMap::with_capacity(tps.len());
-                    for (&tp, &arg_ty) in tps.iter().zip(resolved_targs.iter()) {
-                        subst.insert(tp, arg_ty);
-                    }
-                    let sub_fn = substitute_type(self.types, callee_ty, &subst);
-                    if let Ty::Function(f) = self.types.get(sub_fn) {
-                        fn_ty = f.clone();
-                    }
-                }
+        // 3. Resolve explicit `<T, ...>` or allocate fresh `?T` inference variables for generic callees.
+        if resolved_callee.type_params.is_empty() {
+            if let Some(ta) = type_arguments {
+                self.diagnostics.push(diagnostic::generic_argument_error(
+                    self.file_id,
+                    ta.span,
+                    format!(
+                        "`{}` is not generic and expects 0 type arguments, got {}",
+                        resolved_callee.name,
+                        ta.args.len()
+                    ),
+                ));
+            }
+        } else {
+            let targs = if let Some(ta) = type_arguments {
+                let resolved_targs = resolve_type_args_in_scope(
+                    self.types,
+                    self.symbols,
+                    self.prelude,
+                    self.module,
+                    self.diagnostics,
+                    self.const_exprs,
+                    self.options,
+                    self.file_id,
+                    self.root_scope,
+                    &resolved_callee.name,
+                    &resolved_callee.type_params,
+                    Some(ta.args.as_slice()),
+                    ta.span,
+                    self.state.current_scope,
+                    self.state.owner_ctx,
+                );
+                self.module
+                    .set_generic_instantiation(expr.id, resolved_targs.clone());
+                self.state.infer.track_instantiation(expr.id);
+                resolved_targs
+            } else {
+                let fresh_targs: Vec<TyId> = resolved_callee
+                    .type_params
+                    .iter()
+                    .map(|_| self.state.infer.fresh_type_var(self.types, expr.span))
+                    .collect();
+                self.state
+                    .infer
+                    .defer_type_defaults(resolved_callee.type_params.clone(), fresh_targs.clone());
+                self.module
+                    .set_generic_instantiation(expr.id, fresh_targs.clone());
+                self.state.infer.track_instantiation(expr.id);
+                self.state.infer.defer_bound_check(
+                    resolved_callee.name.clone(),
+                    resolved_callee.type_params.clone(),
+                    fresh_targs.clone(),
+                    expr.span,
+                );
+                fresh_targs
+            };
+
+            let mut subst = HashMap::with_capacity(resolved_callee.type_params.len());
+            for (&tp_id, &arg_ty) in resolved_callee.type_params.iter().zip(targs.iter()) {
+                subst.insert(tp_id, arg_ty);
+            }
+            let sub_callee = substitute_type(self.types, callee_ty, &subst);
+            if let Ty::Function(mut f) = self.types.get(sub_callee).clone() {
+                f.type_param_count = 0;
+                let inst_callee_ty = self.types.intern_function(f.clone());
+                self.record_node_type(callee.id, inst_callee_ty);
+                fn_ty = f;
             }
         }
 
@@ -2506,8 +2750,164 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             }
         }
 
-        self.check_call_args(expr.span, &fn_ty, args);
-        fn_ty.ret
+        self.check_call_args_two_phase(expr.span, &fn_ty, args, None, expected);
+        self.state.infer.resolve_deep(self.types, fn_ty.ret)
+    }
+
+    /// Resolves a call target `callee` without triggering bare-value errors on generic functions or methods.
+    fn synth_callee_for_call(&mut self, callee: &'ast Expr) -> CalleeResolution {
+        match &callee.kind {
+            ExprKind::Parenthesized(inner) => {
+                let res = self.synth_callee_for_call(inner);
+                self.record_node_type(callee.id, res.ty);
+                res
+            }
+            ExprKind::Ident(ident) => {
+                if let Some(err_ty) = self.check_forbidden_default_param_ident(ident) {
+                    self.module.set_resolution(callee.id, Resolution::Error);
+                    self.record_node_type(callee.id, err_ty);
+                    return CalleeResolution {
+                        ty: err_ty,
+                        type_params: Vec::new(),
+                        name: ident.as_str().to_string(),
+                    };
+                }
+                let Some(sym_id) = self
+                    .symbols
+                    .lookup(self.state.current_scope, ident.as_str())
+                else {
+                    self.diagnostics.push(diagnostic::undefined_symbol(
+                        self.file_id,
+                        ident.span,
+                        ident.as_str(),
+                    ));
+                    self.module.set_resolution(callee.id, Resolution::Error);
+                    let err_ty = self.types.error();
+                    self.record_node_type(callee.id, err_ty);
+                    return CalleeResolution {
+                        ty: err_ty,
+                        type_params: Vec::new(),
+                        name: ident.as_str().to_string(),
+                    };
+                };
+                self.module.set_span_symbol(ident.span, sym_id);
+                let kind = self.symbols.get(sym_id).kind.clone();
+                match kind {
+                    SymbolKind::Function { type_params, .. } => {
+                        self.module
+                            .set_resolution(callee.id, Resolution::Symbol(sym_id));
+                        self.ensure_fn_return_resolved(sym_id, callee.span);
+                        let raw_ty = self
+                            .symbols
+                            .get(sym_id)
+                            .ty
+                            .unwrap_or_else(|| self.types.error());
+                        self.record_node_type(callee.id, raw_ty);
+                        CalleeResolution {
+                            ty: raw_ty,
+                            type_params,
+                            name: ident.as_str().to_string(),
+                        }
+                    }
+                    SymbolKind::EnumVariant { .. } => {
+                        self.module
+                            .set_resolution(callee.id, Resolution::EnumVariant(sym_id));
+                        CalleeResolution {
+                            ty: self.types.error(),
+                            type_params: Vec::new(),
+                            name: ident.as_str().to_string(),
+                        }
+                    }
+                    _ => {
+                        let ty = self.resolve_value_symbol_ty(
+                            callee.id,
+                            sym_id,
+                            ident.span,
+                            ident.as_str(),
+                            true,
+                            None,
+                        );
+                        self.record_node_type(callee.id, ty);
+                        CalleeResolution {
+                            ty,
+                            type_params: Vec::new(),
+                            name: ident.as_str().to_string(),
+                        }
+                    }
+                }
+            }
+            ExprKind::Member {
+                target,
+                property,
+                is_optional: false,
+            } => {
+                let prop_name = member_prop_name(property).to_string();
+                match self.resolve_member_access(callee, target, property) {
+                    Some(MemberAccessOutcome::Nominal(access)) => {
+                        let member_sym = access.resolved.symbol;
+                        let ty = self.finish_member_synth(callee, property, access);
+                        self.record_node_type(callee.id, ty);
+                        let type_params = match &self.symbols.get(member_sym).kind {
+                            SymbolKind::Method { type_params, .. }
+                            | SymbolKind::Function { type_params, .. } => type_params.clone(),
+                            _ => Vec::new(),
+                        };
+                        CalleeResolution {
+                            ty,
+                            type_params,
+                            name: prop_name,
+                        }
+                    }
+                    Some(MemberAccessOutcome::AnonField { idx, ty }) => {
+                        self.module
+                            .set_resolution(callee.id, Resolution::AnonField(idx));
+                        self.record_node_type(callee.id, ty);
+                        CalleeResolution {
+                            ty,
+                            type_params: Vec::new(),
+                            name: prop_name,
+                        }
+                    }
+                    Some(MemberAccessOutcome::AnonMethod { idx, ty }) => {
+                        self.module
+                            .set_resolution(callee.id, Resolution::AnonMethod(idx));
+                        self.record_node_type(callee.id, ty);
+                        CalleeResolution {
+                            ty,
+                            type_params: Vec::new(),
+                            name: prop_name,
+                        }
+                    }
+                    Some(MemberAccessOutcome::MapKey { val_ty }) => {
+                        self.module.set_resolution(callee.id, Resolution::MapKey);
+                        let ty = self.prelude.option_ty(self.types, val_ty);
+                        self.record_node_type(callee.id, ty);
+                        CalleeResolution {
+                            ty,
+                            type_params: Vec::new(),
+                            name: prop_name,
+                        }
+                    }
+                    None => {
+                        let err_ty = self.types.error();
+                        self.record_node_type(callee.id, err_ty);
+                        CalleeResolution {
+                            ty: err_ty,
+                            type_params: Vec::new(),
+                            name: prop_name,
+                        }
+                    }
+                }
+            }
+            _ => {
+                let ty = self.synth_expr(callee);
+                CalleeResolution {
+                    ty,
+                    type_params: Vec::new(),
+                    name: "callee".to_string(),
+                }
+            }
+        }
     }
 
     /// Type-checks `super(...)` inside a derived class constructor.
@@ -2522,6 +2922,17 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 self.file_id,
                 expr.span,
                 "`super(...)` cannot be used in a default parameter expression",
+            ));
+            for arg in args {
+                self.synth_expr(&arg.expr);
+            }
+            return self.types.error();
+        }
+        if self.state.in_closure() {
+            self.diagnostics.push(diagnostic::invalid_self_or_super(
+                self.file_id,
+                expr.span,
+                "`super(...)` cannot be called inside an arrow function",
             ));
             for arg in args {
                 self.synth_expr(&arg.expr);
@@ -2563,7 +2974,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         if let Some((ctor_id, _ctor_owner, ctor_fn_ty)) = self.find_inherited_constructor(base_ty) {
             self.module
                 .set_resolution(callee.id, Resolution::Member(ctor_id));
-            self.check_call_args(expr.span, &ctor_fn_ty, args);
+            self.check_call_args_two_phase(expr.span, &ctor_fn_ty, args, None, None);
         } else if !args.is_empty() {
             self.diagnostics.push(diagnostic::argument_count_mismatch(
                 self.file_id,
@@ -2577,13 +2988,14 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         self.types.void()
     }
 
-    /// Checks a `new ClassName(...)` or `new StructName(...)` instantiation expression.
-    fn synth_new(
+    /// Checks a `new ClassName(...)` or `new StructName(...)` instantiation with generic argument inference.
+    fn check_new(
         &mut self,
         expr: &'ast Expr,
         callee: &'ast Expr,
         type_arguments: Option<&'ast kyanos_ast::TypeArguments>,
         args: Option<&'ast [Argument]>,
+        expected: Option<TyId>,
     ) -> TyId {
         let args = args.unwrap_or(&[]);
         let ExprKind::Ident(ident) = &callee.kind else {
@@ -2640,27 +3052,49 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             }
         };
 
-        let resolved_args = resolve_type_args_in_scope(
-            self.types,
-            self.symbols,
-            self.prelude,
-            self.module,
-            self.diagnostics,
-            self.const_exprs,
-            self.options,
-            self.file_id,
-            self.root_scope,
-            ident.as_str(),
-            &type_params,
-            type_arguments.map(|ta| ta.args.as_slice()),
-            type_arguments.map_or(expr.span, |ta| ta.span),
-            self.state.current_scope,
-            self.state.owner_ctx,
-        );
-        if !resolved_args.is_empty() {
+        let resolved_args = if type_params.is_empty() || type_arguments.is_some() {
+            let resolved = resolve_type_args_in_scope(
+                self.types,
+                self.symbols,
+                self.prelude,
+                self.module,
+                self.diagnostics,
+                self.const_exprs,
+                self.options,
+                self.file_id,
+                self.root_scope,
+                ident.as_str(),
+                &type_params,
+                type_arguments.map(|ta| ta.args.as_slice()),
+                type_arguments.map_or(expr.span, |ta| ta.span),
+                self.state.current_scope,
+                self.state.owner_ctx,
+            );
+            if !resolved.is_empty() {
+                self.module
+                    .set_generic_instantiation(expr.id, resolved.clone());
+                self.state.infer.track_instantiation(expr.id);
+            }
+            resolved
+        } else {
+            let fresh_args: Vec<TyId> = type_params
+                .iter()
+                .map(|_| self.state.infer.fresh_type_var(self.types, expr.span))
+                .collect();
+            self.state
+                .infer
+                .defer_type_defaults(type_params.clone(), fresh_args.clone());
             self.module
-                .set_generic_instantiation(expr.id, resolved_args.clone());
-        }
+                .set_generic_instantiation(expr.id, fresh_args.clone());
+            self.state.infer.track_instantiation(expr.id);
+            self.state.infer.defer_bound_check(
+                ident.as_str(),
+                type_params.clone(),
+                fresh_args.clone(),
+                expr.span,
+            );
+            fresh_args
+        };
 
         let instance_ty = self.types.intern_named(sym_id, resolved_args);
         self.record_node_type(callee.id, instance_ty);
@@ -2686,9 +3120,15 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 self.module
                     .set_resolution(expr.id, Resolution::Member(ctor_id));
                 if let Ty::Function(fn_ty) = self.types.get(ctor_ty).clone() {
-                    self.check_call_args(expr.span, &fn_ty, args);
+                    self.check_call_args_two_phase(
+                        expr.span,
+                        &fn_ty,
+                        args,
+                        Some(instance_ty),
+                        expected,
+                    );
                 }
-                return instance_ty;
+                return self.state.infer.resolve_deep(self.types, instance_ty);
             }
             self.diagnostics.push(
                 diagnostic::invalid_cast_or_operator(
@@ -2704,7 +3144,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             for arg in args {
                 self.synth_expr(&arg.expr);
             }
-            return instance_ty;
+            return self.state.infer.resolve_deep(self.types, instance_ty);
         }
 
         if is_class {
@@ -2721,7 +3161,13 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 );
                 self.module
                     .set_resolution(expr.id, Resolution::Member(ctor_id));
-                self.check_call_args(expr.span, &ctor_fn_ty, args);
+                self.check_call_args_two_phase(
+                    expr.span,
+                    &ctor_fn_ty,
+                    args,
+                    Some(instance_ty),
+                    expected,
+                );
             } else {
                 self.module
                     .set_resolution(expr.id, Resolution::Symbol(sym_id));
@@ -2739,10 +3185,28 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                         self.synth_expr(&arg.expr);
                     }
                 }
+                if let Some(exp_ty) = expected {
+                    if self
+                        .state
+                        .infer
+                        .contains_unresolved_type_var(self.types, instance_ty)
+                    {
+                        let _ = self.state.infer.unify(
+                            self.types,
+                            self.symbols,
+                            self.diagnostics,
+                            self.file_id,
+                            self.options.pointer_width,
+                            instance_ty,
+                            exp_ty,
+                            expr.span,
+                        );
+                    }
+                }
             }
         }
 
-        instance_ty
+        self.state.infer.resolve_deep(self.types, instance_ty)
     }
 
     /// Walks a class inheritance chain to find the nearest explicit constructor, returning `(ctor_id, owner_sym, fn_ty)`.
@@ -2798,8 +3262,16 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         None
     }
 
-    /// Validates argument count and checks each argument against `fn_ty.params`.
-    fn check_call_args(&mut self, call_span: Span, fn_ty: &FunctionTy, args: &'ast [Argument]) {
+    /// Validates argument count and checks arguments in two phases: non-contextual/non-arrow args first,
+    /// optional contextual unification on `result_ty.unwrap_or(fn_ty.ret)`, then deferred arrow/contextual args.
+    fn check_call_args_two_phase(
+        &mut self,
+        call_span: Span,
+        fn_ty: &FunctionTy,
+        args: &'ast [Argument],
+        result_ty: Option<TyId>,
+        expected_ret: Option<TyId>,
+    ) {
         let has_rest = fn_ty.params.last().is_some_and(|p| p.is_rest);
         let fixed_params = if has_rest {
             &fn_ty.params[..fn_ty.params.len() - 1]
@@ -2834,6 +3306,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             }
         }
 
+        let mut expectations = Vec::with_capacity(args.len());
         let mut arg_idx = 0;
         for param in fixed_params {
             if arg_idx >= args.len() {
@@ -2841,16 +3314,17 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             }
             let arg = &args[arg_idx];
             if arg.is_spread {
-                let arr_ty = self.prelude.array_ty(self.types, param.ty);
-                self.check_expr(&arg.expr, arr_ty);
+                expectations.push(CallArgExpect::Array(
+                    self.prelude.array_ty(self.types, param.ty),
+                ));
             } else if param.is_question_optional {
                 if let Some(inner_ty) = self.prelude.as_option(self.types, param.ty) {
-                    self.check_question_optional_arg(&arg.expr, param.ty, inner_ty);
+                    expectations.push(CallArgExpect::QuestionOpt(param.ty, inner_ty));
                 } else {
-                    self.check_expr(&arg.expr, param.ty);
+                    expectations.push(CallArgExpect::Exact(param.ty));
                 }
             } else {
-                self.check_expr(&arg.expr, param.ty);
+                expectations.push(CallArgExpect::Exact(param.ty));
             }
             arg_idx += 1;
         }
@@ -2863,23 +3337,103 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 .unwrap_or(rest_param.ty);
             for arg in &args[arg_idx..] {
                 if arg.is_spread {
-                    self.check_expr(&arg.expr, rest_param.ty);
+                    expectations.push(CallArgExpect::Exact(rest_param.ty));
                 } else {
-                    self.check_expr(&arg.expr, elem_ty);
+                    expectations.push(CallArgExpect::Exact(elem_ty));
                 }
             }
         } else {
-            for arg in &args[arg_idx..] {
-                self.synth_expr(&arg.expr);
+            for _ in &args[arg_idx..] {
+                expectations.push(CallArgExpect::ExtraSynth);
+            }
+        }
+
+        // Phase 1: check all non-deferred arguments first so type parameters resolve before lambdas.
+        let mut deferred_indices = Vec::new();
+        for (idx, (arg, expect)) in args.iter().zip(expectations.iter()).enumerate() {
+            if !matches!(expect, CallArgExpect::ExtraSynth) && is_deferred_contextual_arg(&arg.expr)
+            {
+                deferred_indices.push(idx);
+                continue;
+            }
+            self.check_single_call_arg(&arg.expr, expect);
+        }
+
+        // Phase 1.5: propagate expected return context ONLY for still-unresolved `?T` variables.
+        let ret_target = result_ty.unwrap_or(fn_ty.ret);
+        if let Some(exp_ty) = expected_ret {
+            if self
+                .state
+                .infer
+                .contains_unresolved_type_var(self.types, ret_target)
+            {
+                let _ = self.state.infer.unify(
+                    self.types,
+                    self.symbols,
+                    self.diagnostics,
+                    self.file_id,
+                    self.options.pointer_width,
+                    ret_target,
+                    exp_ty,
+                    call_span,
+                );
+            }
+        }
+
+        // Phase 2: check deferred arrow functions and contextual arguments with resolved parameter types.
+        for idx in deferred_indices {
+            self.check_single_call_arg(&args[idx].expr, &expectations[idx]);
+        }
+
+        // Phase 2.5: propagate expected return context if an unannotated arrow left any `?T` unresolved.
+        if let Some(exp_ty) = expected_ret {
+            if self
+                .state
+                .infer
+                .contains_unresolved_type_var(self.types, ret_target)
+            {
+                let _ = self.state.infer.unify(
+                    self.types,
+                    self.symbols,
+                    self.diagnostics,
+                    self.file_id,
+                    self.options.pointer_width,
+                    ret_target,
+                    exp_ty,
+                    call_span,
+                );
             }
         }
     }
 
-    /// Type-checks a `Struct { field: val, ...spread }` literal instantiation.
-    fn synth_struct_instantiation(
+    /// Checks a single call argument expression against its resolved [`CallArgExpect`].
+    fn check_single_call_arg(&mut self, arg_expr: &'ast Expr, expect: &CallArgExpect) {
+        match *expect {
+            CallArgExpect::Exact(ty) => {
+                let resolved = self.state.infer.resolve_deep(self.types, ty);
+                self.check_expr(arg_expr, resolved);
+            }
+            CallArgExpect::Array(arr_ty) => {
+                let resolved = self.state.infer.resolve_deep(self.types, arr_ty);
+                self.check_expr(arg_expr, resolved);
+            }
+            CallArgExpect::QuestionOpt(opt_ty, inner_ty) => {
+                let resolved_opt = self.state.infer.resolve_deep(self.types, opt_ty);
+                let resolved_inner = self.state.infer.resolve_deep(self.types, inner_ty);
+                self.check_question_optional_arg(arg_expr, resolved_opt, resolved_inner);
+            }
+            CallArgExpect::ExtraSynth => {
+                self.synth_expr(arg_expr);
+            }
+        }
+    }
+
+    /// Type-checks a `Struct { field: val, ...spread }` literal with generic argument inference.
+    fn check_struct_instantiation(
         &mut self,
         expr: &'ast Expr,
         si: &'ast StructInstantiationExpr,
+        expected: Option<TyId>,
     ) -> TyId {
         if si.struct_name.parts.len() > 1 {
             self.diagnostics.push(diagnostic::undefined_type(
@@ -2920,40 +3474,59 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             .set_resolution(expr.id, Resolution::Symbol(struct_sym));
         self.module.set_span_symbol(ident.span, struct_sym);
 
-        let resolved_args = resolve_type_args_in_scope(
-            self.types,
-            self.symbols,
-            self.prelude,
-            self.module,
-            self.diagnostics,
-            self.const_exprs,
-            self.options,
-            self.file_id,
-            self.root_scope,
-            ident.as_str(),
-            &type_params,
-            si.type_arguments.as_ref().map(|ta| ta.args.as_slice()),
-            si.type_arguments
-                .as_ref()
-                .map_or(si.struct_name.span, |ta| ta.span),
-            self.state.current_scope,
-            self.state.owner_ctx,
-        );
-        if !resolved_args.is_empty() {
+        let resolved_args = if type_params.is_empty() || si.type_arguments.is_some() {
+            let resolved = resolve_type_args_in_scope(
+                self.types,
+                self.symbols,
+                self.prelude,
+                self.module,
+                self.diagnostics,
+                self.const_exprs,
+                self.options,
+                self.file_id,
+                self.root_scope,
+                ident.as_str(),
+                &type_params,
+                si.type_arguments.as_ref().map(|ta| ta.args.as_slice()),
+                si.type_arguments
+                    .as_ref()
+                    .map_or(si.struct_name.span, |ta| ta.span),
+                self.state.current_scope,
+                self.state.owner_ctx,
+            );
+            if !resolved.is_empty() {
+                self.module
+                    .set_generic_instantiation(expr.id, resolved.clone());
+                self.state.infer.track_instantiation(expr.id);
+            }
+            resolved
+        } else {
+            let fresh_args: Vec<TyId> = type_params
+                .iter()
+                .map(|_| self.state.infer.fresh_type_var(self.types, expr.span))
+                .collect();
+            self.state
+                .infer
+                .defer_type_defaults(type_params.clone(), fresh_args.clone());
             self.module
-                .set_generic_instantiation(expr.id, resolved_args.clone());
-        }
+                .set_generic_instantiation(expr.id, fresh_args.clone());
+            self.state.infer.track_instantiation(expr.id);
+            self.state.infer.defer_bound_check(
+                ident.as_str(),
+                type_params.clone(),
+                fresh_args.clone(),
+                expr.span,
+            );
+            fresh_args
+        };
 
         let struct_ty = self.types.intern_named(struct_sym, resolved_args.clone());
         let mut provided: HashSet<String> = HashSet::new();
-        let mut seen_spans: std::collections::HashMap<String, Span> =
-            std::collections::HashMap::new();
+        let mut seen_spans: HashMap<String, Span> = HashMap::new();
         let mut has_spread = false;
+        let mut deferred_fields: Vec<(&'ast Expr, TyId)> = Vec::new();
 
-        // Validate each initializer entry in `Struct { ... }`:
-        // - Spread (`...base`): marks `has_spread` and checks the source matches `struct_ty`.
-        // - Field (`name: val` or shorthand `name`): rejects duplicates/unknown/static fields,
-        //   resolves the instantiated field type, and checks the value or matching local binding.
+        // Phase 1: validate spreads, field existence/visibility, shorthands, and non-deferred field values.
         for init in &si.fields {
             match init {
                 StructFieldInit::Spread { expr: sp_expr, .. } => {
@@ -3022,7 +3595,11 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
 
                     match value {
                         Some(val_expr) => {
-                            self.check_expr(val_expr, field_ty);
+                            if is_deferred_contextual_arg(val_expr) {
+                                deferred_fields.push((val_expr, field_ty));
+                            } else {
+                                self.check_expr(val_expr, field_ty);
+                            }
                         }
                         None => {
                             if self.check_forbidden_default_param_ident(name).is_some() {
@@ -3031,59 +3608,25 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                                 self.symbols.lookup(self.state.current_scope, f_name)
                             {
                                 self.module.set_span_symbol(name.span, local_sym);
-                                let local_kind = self.symbols.get(local_sym).kind.clone();
-                                match local_kind {
-                                    SymbolKind::Struct { .. }
-                                    | SymbolKind::Class { .. }
-                                    | SymbolKind::Interface { .. }
-                                    | SymbolKind::Enum { .. }
-                                    | SymbolKind::TypeAlias { .. } => {
-                                        self.diagnostics.push(
-                                            diagnostic::invalid_cast_or_operator(
-                                                self.file_id,
-                                                name.span,
-                                                format!(
-                                                "Type `{}` cannot be used as a value expression",
-                                                f_name
-                                            ),
-                                            ),
-                                        );
-                                    }
-                                    SymbolKind::Function { .. } => {
-                                        self.ensure_fn_return_resolved(local_sym, name.span);
-                                        let local_ty = self
-                                            .symbols
-                                            .get(local_sym)
-                                            .ty
-                                            .unwrap_or_else(|| self.types.error());
-                                        self.state.infer.check_assignable(
-                                            self.types,
-                                            self.symbols,
-                                            self.prelude,
-                                            self.diagnostics,
-                                            self.file_id,
-                                            self.options.pointer_width,
-                                            local_ty,
-                                            field_ty,
-                                            name.span,
-                                        );
-                                    }
-                                    _ => {
-                                        let local_ty =
-                                            self.ensure_var_or_field_typed(local_sym, name.span);
-                                        self.state.infer.check_assignable(
-                                            self.types,
-                                            self.symbols,
-                                            self.prelude,
-                                            self.diagnostics,
-                                            self.file_id,
-                                            self.options.pointer_width,
-                                            local_ty,
-                                            field_ty,
-                                            name.span,
-                                        );
-                                    }
-                                }
+                                let local_ty = self.resolve_value_symbol_ty(
+                                    NodeId::DUMMY,
+                                    local_sym,
+                                    name.span,
+                                    f_name,
+                                    false,
+                                    Some(field_ty),
+                                );
+                                self.state.infer.check_assignable(
+                                    self.types,
+                                    self.symbols,
+                                    self.prelude,
+                                    self.diagnostics,
+                                    self.file_id,
+                                    self.options.pointer_width,
+                                    local_ty,
+                                    field_ty,
+                                    name.span,
+                                );
                             } else {
                                 self.diagnostics.push(diagnostic::undefined_symbol(
                                     self.file_id,
@@ -3095,6 +3638,32 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                     }
                 }
             }
+        }
+
+        // Phase 1.5: propagate expected struct type context when any type parameter remains `?T`.
+        if let Some(exp_ty) = expected {
+            if self
+                .state
+                .infer
+                .contains_unresolved_type_var(self.types, struct_ty)
+            {
+                let _ = self.state.infer.unify(
+                    self.types,
+                    self.symbols,
+                    self.diagnostics,
+                    self.file_id,
+                    self.options.pointer_width,
+                    struct_ty,
+                    exp_ty,
+                    expr.span,
+                );
+            }
+        }
+
+        // Phase 2: check deferred contextual fields (arrow functions, empty arrays, null).
+        for (val_expr, raw_ft) in deferred_fields {
+            let resolved_ft = self.state.infer.resolve_deep(self.types, raw_ft);
+            self.check_expr(val_expr, resolved_ft);
         }
 
         if !has_spread {
@@ -3125,7 +3694,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             }
         }
 
-        struct_ty
+        self.state.infer.resolve_deep(self.types, struct_ty)
     }
 
     /// Type-checks a template string, verifying every interpolated expression has `.toString()`.
@@ -3521,142 +4090,6 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             })
     }
 
-    /// Checks `None`, `Option.None`, `Some(v)`, or `Option.Some(v)` contextually under `Option<inner_ty>`.
-    fn try_check_option_variant(
-        &mut self,
-        expr: &'ast Expr,
-        opt_ty: TyId,
-        inner_ty: TyId,
-    ) -> Option<TyId> {
-        match &expr.kind {
-            ExprKind::Ident(id)
-                if self.symbols.lookup(self.state.current_scope, id.as_str())
-                    == Some(self.prelude.option_none) =>
-            {
-                self.module
-                    .set_resolution(expr.id, Resolution::EnumVariant(self.prelude.option_none));
-                self.module
-                    .set_span_symbol(id.span, self.prelude.option_none);
-                Some(self.record_node_type(expr.id, opt_ty))
-            }
-            ExprKind::Member {
-                target,
-                property: MemberProperty::Ident(prop),
-                is_optional: false,
-            } if matches!(
-                &target.kind,
-                ExprKind::Ident(id)
-                    if self.symbols.lookup(self.state.current_scope, id.as_str())
-                        == Some(self.prelude.option)
-                    && prop.as_str() == "None"
-            ) =>
-            {
-                if let ExprKind::Ident(id) = &target.kind {
-                    self.module
-                        .set_resolution(target.id, Resolution::Symbol(self.prelude.option));
-                    self.module.set_span_symbol(id.span, self.prelude.option);
-                }
-                self.record_node_type(target.id, opt_ty);
-                self.module
-                    .set_resolution(expr.id, Resolution::EnumVariant(self.prelude.option_none));
-                self.module
-                    .set_span_symbol(prop.span, self.prelude.option_none);
-                Some(self.record_node_type(expr.id, opt_ty))
-            }
-            ExprKind::Call { callee, args, .. } => {
-                let matched_some = match &callee.kind {
-                    ExprKind::Ident(id)
-                        if self.symbols.lookup(self.state.current_scope, id.as_str())
-                            == Some(self.prelude.option_some) =>
-                    {
-                        self.module
-                            .set_span_symbol(id.span, self.prelude.option_some);
-                        true
-                    }
-                    ExprKind::Member {
-                        target,
-                        property: MemberProperty::Ident(prop),
-                        is_optional: false,
-                    } if matches!(
-                        &target.kind,
-                        ExprKind::Ident(id)
-                            if self.symbols.lookup(self.state.current_scope, id.as_str())
-                                == Some(self.prelude.option)
-                            && prop.as_str() == "Some"
-                    ) =>
-                    {
-                        if let ExprKind::Ident(id) = &target.kind {
-                            self.module
-                                .set_resolution(target.id, Resolution::Symbol(self.prelude.option));
-                            self.module.set_span_symbol(id.span, self.prelude.option);
-                        }
-                        self.record_node_type(target.id, opt_ty);
-                        self.module
-                            .set_span_symbol(prop.span, self.prelude.option_some);
-                        true
-                    }
-                    _ => false,
-                };
-                if !matched_some {
-                    return None;
-                }
-                self.module
-                    .set_resolution(callee.id, Resolution::EnumVariant(self.prelude.option_some));
-                self.record_node_type(callee.id, opt_ty);
-                self.module
-                    .set_generic_instantiation(expr.id, vec![inner_ty]);
-                if args.len() != 1 {
-                    self.diagnostics.push(diagnostic::argument_count_mismatch(
-                        self.file_id,
-                        expr.span,
-                        format!(
-                            "Variant `Option.Some` expects 1 argument, got {}",
-                            args.len()
-                        ),
-                    ));
-                    for arg in args {
-                        self.synth_expr(&arg.expr);
-                    }
-                } else {
-                    self.check_expr(&args[0].expr, inner_ty);
-                }
-                Some(self.record_node_type(expr.id, opt_ty))
-            }
-            _ => None,
-        }
-    }
-
-    /// Checks an argument passed to an `x?: T` (`Option<T>`) parameter, allowing limited `T -> Option<T>` lifting.
-    fn check_question_optional_arg(&mut self, arg_expr: &'ast Expr, opt_ty: TyId, inner_ty: TyId) {
-        if is_null_literal(arg_expr) || self.is_option_variant_expr(arg_expr) {
-            self.check_expr(arg_expr, opt_ty);
-            return;
-        }
-        if is_contextual_value_expr(arg_expr) {
-            self.check_expr(arg_expr, inner_ty);
-            return;
-        }
-        let raw_ty = self.synth_expr(arg_expr);
-        let found = self.state.infer.resolve_shallow(self.types, raw_ty);
-        if self.types.is_error(found)
-            || found == self.types.never()
-            || subtype::is_assignable(self.types, self.symbols, self.prelude, found, opt_ty)
-        {
-            return;
-        }
-        self.state.infer.check_assignable(
-            self.types,
-            self.symbols,
-            self.prelude,
-            self.diagnostics,
-            self.file_id,
-            self.options.pointer_width,
-            found,
-            inner_ty,
-            arg_expr.span,
-        );
-    }
-
     /// Returns `true` if `expr` is `None`, `Some(...)`, `Option.None`, or `Option.Some(...)`.
     fn is_option_variant_expr(&self, expr: &Expr) -> bool {
         match &expr.kind {
@@ -3791,7 +4224,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 property,
                 is_optional: false,
             } => {
-                let member_ty = self.synth_member(inner, recv, property);
+                let member_ty = self.check_member(inner, recv, property, None);
                 self.record_node_type(inner.id, member_ty);
                 if self.types.is_error(member_ty) {
                     return self.types.error();
@@ -4155,7 +4588,15 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                     } else if let Some(sym_id) = self.symbols.lookup(self.state.current_scope, &key)
                     {
                         self.module.set_span_symbol(name.span, sym_id);
-                        self.resolve_value_symbol_ty(NodeId::DUMMY, sym_id, name.span, &key, false)
+                        let expected_field = self.expected_anon_field_ty(expected, &key);
+                        self.resolve_value_symbol_ty(
+                            NodeId::DUMMY,
+                            sym_id,
+                            name.span,
+                            &key,
+                            false,
+                            expected_field,
+                        )
                     } else {
                         self.diagnostics.push(diagnostic::undefined_symbol(
                             self.file_id,
@@ -4274,6 +4715,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         let saved_labels = std::mem::take(&mut self.state.labels);
         let saved_in_default_arg = self.state.in_default_arg;
         let saved_forbidden_params = std::mem::take(&mut self.state.forbidden_default_params);
+        let saved_closures = std::mem::take(&mut self.state.closure_stack);
 
         let fn_scope = self
             .symbols
@@ -4480,6 +4922,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         self.state.labels = saved_labels;
         self.state.in_default_arg = saved_in_default_arg;
         self.state.forbidden_default_params = saved_forbidden_params;
+        self.state.closure_stack = saved_closures;
 
         FunctionTy {
             type_param_count: 0,
@@ -4665,6 +5108,810 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             }
             PropertyName::Ident(_) => {}
         }
+    }
+
+    /// Checks an argument passed to an `x?: T` (`Option<T>`) parameter, allowing limited `T -> Option<T>` lifting.
+    fn check_question_optional_arg(&mut self, arg_expr: &'ast Expr, opt_ty: TyId, inner_ty: TyId) {
+        if is_null_literal(arg_expr) || self.is_option_variant_expr(arg_expr) {
+            self.check_expr(arg_expr, opt_ty);
+            return;
+        }
+        if is_contextual_value_expr(arg_expr) {
+            self.check_expr(arg_expr, inner_ty);
+            return;
+        }
+        let raw_ty = self.synth_expr(arg_expr);
+        let found = self.state.infer.resolve_shallow(self.types, raw_ty);
+        if self.types.is_error(found)
+            || found == self.types.never()
+            || subtype::is_assignable(self.types, self.symbols, self.prelude, found, opt_ty)
+        {
+            return;
+        }
+        self.state.infer.check_assignable(
+            self.types,
+            self.symbols,
+            self.prelude,
+            self.diagnostics,
+            self.file_id,
+            self.options.pointer_width,
+            found,
+            inner_ty,
+            arg_expr.span,
+        );
+    }
+
+    /// Instantiates a generic or non-generic enum variant type, pre-unifying with `expected` if possible.
+    fn instantiate_enum_variant(
+        &mut self,
+        node_id: NodeId,
+        variant_sym: SymbolId,
+        explicit_type_args: Option<&'ast kyanos_ast::TypeArguments>,
+        expected: Option<TyId>,
+        span: Span,
+    ) -> TyId {
+        let SymbolKind::EnumVariant { parent_enum, .. } = self.symbols.get(variant_sym).kind else {
+            return self.types.error();
+        };
+        let (enum_name, type_params) = {
+            let sym = self.symbols.get(parent_enum);
+            let tps = match &sym.kind {
+                SymbolKind::Enum { type_params, .. } => type_params.clone(),
+                _ => Vec::new(),
+            };
+            (sym.name.clone(), tps)
+        };
+
+        if type_params.is_empty() {
+            if let Some(ta) = explicit_type_args {
+                self.diagnostics.push(diagnostic::generic_argument_error(
+                    self.file_id,
+                    ta.span,
+                    format!(
+                        "Enum `{}` is not generic and expects 0 type arguments, got {}",
+                        enum_name,
+                        ta.args.len()
+                    ),
+                ));
+            }
+            return self
+                .symbols
+                .get(parent_enum)
+                .ty
+                .unwrap_or_else(|| self.types.error());
+        }
+
+        let targs = if let Some(ta) = explicit_type_args {
+            let resolved = resolve_type_args_in_scope(
+                self.types,
+                self.symbols,
+                self.prelude,
+                self.module,
+                self.diagnostics,
+                self.const_exprs,
+                self.options,
+                self.file_id,
+                self.root_scope,
+                &enum_name,
+                &type_params,
+                Some(ta.args.as_slice()),
+                ta.span,
+                self.state.current_scope,
+                self.state.owner_ctx,
+            );
+            self.module
+                .set_generic_instantiation(node_id, resolved.clone());
+            self.state.infer.track_instantiation(node_id);
+            resolved
+        } else {
+            let fresh_args: Vec<TyId> = type_params
+                .iter()
+                .map(|_| self.state.infer.fresh_type_var(self.types, span))
+                .collect();
+            self.state
+                .infer
+                .defer_type_defaults(type_params.clone(), fresh_args.clone());
+            self.module
+                .set_generic_instantiation(node_id, fresh_args.clone());
+            self.state.infer.track_instantiation(node_id);
+            self.state.infer.defer_bound_check(
+                enum_name,
+                type_params.clone(),
+                fresh_args.clone(),
+                span,
+            );
+            fresh_args
+        };
+
+        let inst_ty = self.types.intern_named(parent_enum, targs.clone());
+        if explicit_type_args.is_none() {
+            if let Some(exp_ty) = expected {
+                let resolved_exp = self.state.infer.resolve_shallow(self.types, exp_ty);
+                if let Ty::Named {
+                    symbol: exp_sym,
+                    type_args: exp_args,
+                } = self.types.get(resolved_exp).clone()
+                {
+                    if exp_sym == parent_enum && exp_args.len() == targs.len() {
+                        for (&targ, &exp_arg) in targs.iter().zip(exp_args.iter()) {
+                            let _ = self.state.infer.unify(
+                                self.types,
+                                self.symbols,
+                                self.diagnostics,
+                                self.file_id,
+                                self.options.pointer_width,
+                                targ,
+                                exp_arg,
+                                span,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        self.state.infer.resolve_deep(self.types, inst_ty)
+    }
+
+    /// Type-checks `Variant(args...)` or `Enum.Variant(args...)` with generic argument inference.
+    fn try_check_enum_variant_call(
+        &mut self,
+        expr: &'ast Expr,
+        callee: &'ast Expr,
+        type_arguments: Option<&'ast kyanos_ast::TypeArguments>,
+        args: &'ast [Argument],
+        expected: Option<TyId>,
+    ) -> Option<TyId> {
+        let inner_callee = unwrap_parens(callee);
+        let (enum_sym, v_sym, display_name, target_id_opt) = match &inner_callee.kind {
+            ExprKind::Ident(id) => {
+                if self.check_forbidden_default_param_ident(id).is_some() {
+                    return None;
+                }
+                let sym = self.symbols.lookup(self.state.current_scope, id.as_str())?;
+                if let SymbolKind::EnumVariant { parent_enum, .. } = self.symbols.get(sym).kind {
+                    self.module.set_span_symbol(id.span, sym);
+                    (parent_enum, sym, id.as_str().to_string(), None)
+                } else {
+                    return None;
+                }
+            }
+            ExprKind::Member {
+                target,
+                property,
+                is_optional: false,
+            } => {
+                let ExprKind::Ident(enum_id_ast) = &target.kind else {
+                    return None;
+                };
+                if self
+                    .check_forbidden_default_param_ident(enum_id_ast)
+                    .is_some()
+                {
+                    return None;
+                }
+                let enum_sym = self
+                    .symbols
+                    .lookup(self.state.current_scope, enum_id_ast.as_str())?;
+                if !matches!(self.symbols.get(enum_sym).kind, SymbolKind::Enum { .. }) {
+                    return None;
+                }
+                let v_name = member_prop_name(property);
+                let v_sym = self.symbols.lookup_member(enum_sym, v_name)?;
+                if !matches!(self.symbols.get(v_sym).kind, SymbolKind::EnumVariant { .. }) {
+                    return None;
+                }
+                self.module
+                    .set_resolution(target.id, Resolution::Symbol(enum_sym));
+                self.module.set_span_symbol(enum_id_ast.span, enum_sym);
+                self.module.set_span_symbol(property.span(), v_sym);
+                (
+                    enum_sym,
+                    v_sym,
+                    format!("{}.{}", enum_id_ast.as_str(), v_name),
+                    Some(target.id),
+                )
+            }
+            _ => return None,
+        };
+
+        self.module
+            .set_resolution(callee.id, Resolution::EnumVariant(v_sym));
+        let inst_enum_ty =
+            self.instantiate_enum_variant(expr.id, v_sym, type_arguments, expected, expr.span);
+        if let Some(tid) = target_id_opt {
+            self.record_node_type(tid, inst_enum_ty);
+        }
+        self.record_node_type(callee.id, inst_enum_ty);
+
+        let payload_types = match &self.symbols.get(v_sym).kind {
+            SymbolKind::EnumVariant { payload_types, .. } => payload_types.clone(),
+            _ => Vec::new(),
+        };
+        let type_params = match &self.symbols.get(enum_sym).kind {
+            SymbolKind::Enum { type_params, .. } => type_params.clone(),
+            _ => Vec::new(),
+        };
+        let inst_args = match self.types.get(inst_enum_ty) {
+            Ty::Named { type_args, .. } => type_args.clone(),
+            _ => Vec::new(),
+        };
+        let mut subst = HashMap::with_capacity(type_params.len());
+        for (&tp_id, &arg_ty) in type_params.iter().zip(inst_args.iter()) {
+            subst.insert(tp_id, arg_ty);
+        }
+
+        let fn_params: Vec<FnParamTy> = payload_types
+            .iter()
+            .map(|&(_, raw_pty)| {
+                let pty = substitute_type(self.types, raw_pty, &subst);
+                FnParamTy::required(pty)
+            })
+            .collect();
+        let synth_fn_ty = FunctionTy {
+            type_param_count: 0,
+            params: fn_params,
+            is_variadic: false,
+            ret: inst_enum_ty,
+            type_predicate: None,
+        };
+
+        if args.len() != payload_types.len() {
+            self.diagnostics.push(diagnostic::argument_count_mismatch(
+                self.file_id,
+                expr.span,
+                format!(
+                    "Variant `{}` expects {} argument(s), got {}",
+                    display_name,
+                    payload_types.len(),
+                    args.len()
+                ),
+            ));
+        }
+
+        // Check payload arguments with two-phase inference (suppress duplicate count error).
+        let mut expectations = Vec::with_capacity(args.len());
+        for (idx, arg) in args.iter().enumerate() {
+            if let Some(param) = synth_fn_ty.params.get(idx) {
+                if arg.is_spread {
+                    expectations.push(CallArgExpect::Array(
+                        self.prelude.array_ty(self.types, param.ty),
+                    ));
+                } else {
+                    expectations.push(CallArgExpect::Exact(param.ty));
+                }
+            } else {
+                expectations.push(CallArgExpect::ExtraSynth);
+            }
+        }
+        let mut deferred = Vec::new();
+        for (idx, (arg, expect)) in args.iter().zip(expectations.iter()).enumerate() {
+            if !matches!(expect, CallArgExpect::ExtraSynth) && is_deferred_contextual_arg(&arg.expr)
+            {
+                deferred.push(idx);
+                continue;
+            }
+            self.check_single_call_arg(&arg.expr, expect);
+        }
+        for idx in deferred {
+            self.check_single_call_arg(&args[idx].expr, &expectations[idx]);
+        }
+
+        Some(self.state.infer.resolve_deep(self.types, inst_enum_ty))
+    }
+
+    /// Instantiates a bare generic function value against a concrete expected function type.
+    #[allow(clippy::too_many_arguments)]
+    fn instantiate_generic_fn_value(
+        &mut self,
+        node_id: NodeId,
+        _sym_id: SymbolId,
+        name: &str,
+        type_params: &[SymbolId],
+        raw_ty: TyId,
+        expected: Option<TyId>,
+        span: Span,
+    ) -> TyId {
+        let exp_fn_ty = expected.and_then(|exp| {
+            let resolved = self.state.infer.resolve_shallow(self.types, exp);
+            match self.types.get(resolved) {
+                Ty::Function(f) if f.type_param_count == 0 => Some(resolved),
+                _ => None,
+            }
+        });
+
+        let Some(exp_ty) = exp_fn_ty else {
+            self.diagnostics
+                .push(diagnostic::cannot_infer_without_context(
+                    self.file_id,
+                    span,
+                    format!(
+                        "Cannot infer generic type arguments for function `{}` without an expected function type",
+                        name
+                    ),
+                ));
+            return self.types.error();
+        };
+
+        let fresh_args: Vec<TyId> = type_params
+            .iter()
+            .map(|_| self.state.infer.fresh_type_var(self.types, span))
+            .collect();
+        self.state
+            .infer
+            .defer_type_defaults(type_params.to_vec(), fresh_args.clone());
+        if !node_id.is_dummy() {
+            self.module
+                .set_generic_instantiation(node_id, fresh_args.clone());
+            self.state.infer.track_instantiation(node_id);
+        }
+        self.state
+            .infer
+            .defer_bound_check(name, type_params.to_vec(), fresh_args.clone(), span);
+
+        let mut subst = HashMap::with_capacity(type_params.len());
+        for (&tp_id, &arg_ty) in type_params.iter().zip(fresh_args.iter()) {
+            subst.insert(tp_id, arg_ty);
+        }
+        let sub_ty = substitute_type(self.types, raw_ty, &subst);
+        let inst_ty = if let Ty::Function(mut f) = self.types.get(sub_ty).clone() {
+            f.type_param_count = 0;
+            self.types.intern_function(f)
+        } else {
+            sub_ty
+        };
+
+        let _ = self.state.infer.try_assign_with_inference(
+            self.types,
+            self.symbols,
+            self.prelude,
+            self.diagnostics,
+            self.file_id,
+            self.options.pointer_width,
+            inst_ty,
+            exp_ty,
+            span,
+        );
+        self.state.infer.resolve_deep(self.types, inst_ty)
+    }
+
+    /// Type-checks an arrow function / closure expression with bidirectional inference and capture collection.
+    fn check_arrow_function(
+        &mut self,
+        expr: &'ast Expr,
+        arrow: &'ast ArrowFunctionExpr,
+        expected: Option<TyId>,
+    ) -> TyId {
+        if let Some(tp) = &arrow.type_parameters {
+            self.diagnostics.push(
+                diagnostic::generic_argument_error(
+                    self.file_id,
+                    tp.span,
+                    "Generic type parameters on anonymous arrow functions are not supported",
+                )
+                .with_hint("Define a named generic function `function name<T>(...)` instead."),
+            );
+            return self.types.error();
+        }
+
+        let expected_fn = expected.and_then(|exp| {
+            let resolved = self.state.infer.resolve_deep(self.types, exp);
+            match self.types.get(resolved).clone() {
+                Ty::Function(f) => Some(f),
+                _ => None,
+            }
+        });
+        let expected_rest_elem = expected_fn
+            .as_ref()
+            .and_then(|f| f.params.last().filter(|p| p.is_rest))
+            .map(|r| self.prelude.as_array(self.types, r.ty).unwrap_or(r.ty));
+        let expected_fixed_count = expected_fn.as_ref().map_or(0, |f| {
+            if f.params.last().is_some_and(|p| p.is_rest) {
+                f.params.len() - 1
+            } else {
+                f.params.len()
+            }
+        });
+
+        let saved_scope = self.state.current_scope;
+        let saved_ret_mode = self.state.ret_mode.clone();
+        let saved_loop_depth = self.state.loop_depth;
+        let saved_labels = std::mem::take(&mut self.state.labels);
+        let saved_in_default_arg = self.state.in_default_arg;
+        let saved_forbidden_params = std::mem::take(&mut self.state.forbidden_default_params);
+
+        let arrow_scope = self
+            .symbols
+            .create_scope(ScopeKind::Function(SymbolId::DUMMY), Some(saved_scope));
+        let in_struct_method = self
+            .state
+            .owner_type
+            .is_some_and(|o| o.is_struct && !o.is_static);
+        self.state.closure_stack.push(ClosureFrame {
+            body_scope: arrow_scope,
+            captures: Vec::new(),
+            captured_locals: HashSet::new(),
+            captured_this: false,
+            in_struct_method,
+        });
+
+        let mut fn_params = Vec::with_capacity(
+            arrow.params.params.len() + usize::from(arrow.params.rest.is_some()),
+        );
+        let mut seen_optional = false;
+        let mut param_names: Vec<String> = Vec::with_capacity(arrow.params.params.len());
+
+        // Resolve arrow parameters sequentially using explicit annotations or contextual `expected_fn` types.
+        for (idx, param) in arrow.params.params.iter().enumerate() {
+            if param.accessibility.is_some() || param.is_readonly {
+                self.diagnostics.push(diagnostic::invalid_declaration(
+                    self.file_id,
+                    param.span,
+                    "Parameter visibility and `readonly` modifiers are only allowed on constructors",
+                ));
+            }
+            if param.is_optional && param.default.is_some() {
+                self.diagnostics.push(diagnostic::invalid_declaration(
+                    self.file_id,
+                    param.span,
+                    "Parameter cannot have both `?` optional marker and a default value",
+                ));
+            }
+            let is_opt = param.is_optional || param.default.is_some();
+            if is_opt {
+                seen_optional = true;
+            } else if seen_optional {
+                self.diagnostics.push(diagnostic::invalid_declaration(
+                    self.file_id,
+                    param.span,
+                    "Required parameter cannot follow an optional parameter",
+                ));
+            }
+
+            let is_question_opt = param.is_optional && param.default.is_none();
+            let raw_ty = if let Some(ty_node) = &param.ty {
+                self.resolve_ast_type(ty_node)
+            } else if let Some(exp_ty) = expected_fn.as_ref().and_then(|f| {
+                if idx < expected_fixed_count {
+                    Some(f.params[idx].ty)
+                } else {
+                    expected_rest_elem
+                }
+            }) {
+                exp_ty
+            } else {
+                let name_label = match &param.target {
+                    BindingTarget::Ident(id) => format!("parameter `{}`", id.as_str()),
+                    _ => "parameter".to_string(),
+                };
+                self.diagnostics.push(diagnostic::missing_type_annotation(
+                    self.file_id,
+                    param.span,
+                    &name_label,
+                ));
+                self.types.error()
+            };
+
+            let param_ty = if is_question_opt
+                && !raw_ty.is_dummy()
+                && !self.types.is_error(raw_ty)
+                && self.prelude.as_option(self.types, raw_ty).is_none()
+            {
+                self.prelude.option_ty(self.types, raw_ty)
+            } else {
+                raw_ty
+            };
+
+            if let Some(default_expr) = &param.default {
+                self.state.current_scope = arrow_scope;
+                self.state.in_default_arg = true;
+                self.state.forbidden_default_params.clear();
+                for p in &arrow.params.params[param_names.len()..] {
+                    if let BindingTarget::Ident(id) = &p.target {
+                        self.state
+                            .forbidden_default_params
+                            .insert(id.as_str().to_string());
+                    }
+                }
+                self.check_expr(default_expr, param_ty);
+                self.state.in_default_arg = false;
+                self.state.forbidden_default_params.clear();
+                self.state.current_scope = saved_scope;
+            }
+
+            if let BindingTarget::Ident(id) = &param.target {
+                param_names.push(id.as_str().to_string());
+                let sym = Symbol::new(
+                    id.as_str(),
+                    SymbolKind::Variable {
+                        binding: BindingKind::Param,
+                        is_global: false,
+                    },
+                    self.module.module_id,
+                    self.file_id,
+                    id.span,
+                    Visibility::ModulePrivate,
+                )
+                .with_ty(param_ty);
+                match self.symbols.declare(arrow_scope, sym) {
+                    Ok(sym_id) => {
+                        self.module.set_span_symbol(id.span, sym_id);
+                        self.state.infer.track_symbol(sym_id);
+                    }
+                    Err(err) => {
+                        let prev = self.symbols.get(err.existing);
+                        self.diagnostics.push(diagnostic::duplicate_definition(
+                            self.file_id,
+                            id.span,
+                            id.as_str(),
+                            prev.file_id,
+                            prev.span,
+                        ));
+                    }
+                }
+            } else {
+                param_names.push(String::new());
+            }
+
+            fn_params.push(FnParamTy {
+                ty: param_ty,
+                is_optional: is_opt,
+                is_question_optional: is_question_opt,
+                is_rest: false,
+                is_readonly: param.is_readonly,
+            });
+        }
+
+        if let Some(rest) = &arrow.params.rest {
+            let rest_ty = if let Some(ty_node) = &rest.ty {
+                let r_ty = self.resolve_ast_type(ty_node);
+                if !self.types.is_error(r_ty) && self.prelude.as_array(self.types, r_ty).is_none() {
+                    self.diagnostics.push(diagnostic::invalid_declaration(
+                        self.file_id,
+                        rest.span,
+                        "Rest parameter must have an array type `T[]`",
+                    ));
+                }
+                r_ty
+            } else if let Some(exp_rest) = expected_fn
+                .as_ref()
+                .and_then(|f| f.params.last().filter(|p| p.is_rest))
+            {
+                exp_rest.ty
+            } else {
+                self.diagnostics.push(diagnostic::missing_type_annotation(
+                    self.file_id,
+                    rest.span,
+                    &format!("rest parameter `{}`", rest.name.as_str()),
+                ));
+                self.types.error()
+            };
+
+            let sym = Symbol::new(
+                rest.name.as_str(),
+                SymbolKind::Variable {
+                    binding: BindingKind::RestParam,
+                    is_global: false,
+                },
+                self.module.module_id,
+                self.file_id,
+                rest.name.span,
+                Visibility::ModulePrivate,
+            )
+            .with_ty(rest_ty);
+            match self.symbols.declare(arrow_scope, sym) {
+                Ok(sym_id) => {
+                    self.module.set_span_symbol(rest.name.span, sym_id);
+                    self.state.infer.track_symbol(sym_id);
+                }
+                Err(err) => {
+                    let prev = self.symbols.get(err.existing);
+                    self.diagnostics.push(diagnostic::duplicate_definition(
+                        self.file_id,
+                        rest.name.span,
+                        rest.name.as_str(),
+                        prev.file_id,
+                        prev.span,
+                    ));
+                }
+            }
+            fn_params.push(FnParamTy {
+                ty: rest_ty,
+                is_optional: false,
+                is_question_optional: false,
+                is_rest: true,
+                is_readonly: false,
+            });
+        }
+
+        let (explicit_ret, type_predicate) = match &arrow.return_type {
+            Some(ReturnType::Type(ty_node)) => (Some(self.resolve_ast_type(ty_node)), None),
+            Some(ReturnType::Predicate(pred)) => {
+                let target_ty = self.resolve_ast_type(&pred.ty);
+                let param_index = arrow.params.params.iter().position(|p| match &p.target {
+                    BindingTarget::Ident(id) => id.as_str() == pred.target.as_str(),
+                    _ => false,
+                });
+                let tp = param_index.map(|idx| TypePredicateTy {
+                    param_index: idx,
+                    target_ty,
+                });
+                (Some(self.types.bool()), tp)
+            }
+            None => (None, None),
+        };
+
+        self.state.current_scope = arrow_scope;
+        self.state.loop_depth = 0;
+        self.state.in_default_arg = false;
+
+        let ret_ty = match &arrow.body {
+            ArrowBody::Expr(body_expr) => {
+                let target_ret = explicit_ret.or_else(|| expected_fn.as_ref().map(|f| f.ret));
+                match target_ret {
+                    Some(t) if t == self.types.void() => {
+                        let body_ty = self.synth_expr(body_expr);
+                        let body_res = self.state.infer.resolve_shallow(self.types, body_ty);
+                        if body_res != self.types.void()
+                            && body_res != self.types.never()
+                            && !self.types.is_error(body_res)
+                        {
+                            let got = self.types.format_ty(body_res, self.symbols);
+                            self.diagnostics.push(
+                                diagnostic::type_mismatch(
+                                    self.file_id,
+                                    body_expr.span,
+                                    "void",
+                                    &got,
+                                )
+                                .with_hint(
+                                    "Wrap the expression in a block `{ ...; }` to discard its value.",
+                                ),
+                            );
+                        }
+                        self.types.void()
+                    }
+                    Some(t) if !self.types.is_error(t) => {
+                        let checked = self.check_expr(body_expr, t);
+                        explicit_ret
+                            .unwrap_or_else(|| self.state.infer.resolve_deep(self.types, checked))
+                    }
+                    _ => {
+                        let body_ty = self.synth_expr(body_expr);
+                        explicit_ret
+                            .unwrap_or_else(|| self.state.infer.resolve_deep(self.types, body_ty))
+                    }
+                }
+            }
+            ArrowBody::Block(block) => {
+                let concrete_expected_ret = explicit_ret.or_else(|| {
+                    expected_fn.as_ref().and_then(|f| {
+                        if !self.types.is_error(f.ret)
+                            && !self
+                                .state
+                                .infer
+                                .contains_unresolved_type_var(self.types, f.ret)
+                        {
+                            Some(f.ret)
+                        } else {
+                            None
+                        }
+                    })
+                });
+                self.state.ret_mode = match concrete_expected_ret {
+                    Some(expected_r) => ReturnMode::Explicit {
+                        expected: expected_r,
+                        disallow_value: false,
+                    },
+                    None => ReturnMode::Infer { inferred: None },
+                };
+                self.check_block_stmts(block, false);
+                match (&self.state.ret_mode, explicit_ret, concrete_expected_ret) {
+                    (_, Some(exp), _) => exp,
+                    (_, None, Some(exp)) => exp,
+                    (ReturnMode::Infer { inferred }, None, None) => {
+                        let raw_ret = inferred.unwrap_or_else(|| self.types.void());
+                        self.state.infer.resolve_deep(self.types, raw_ret)
+                    }
+                    _ => self.types.void(),
+                }
+            }
+        };
+
+        let frame = self
+            .state
+            .closure_stack
+            .pop()
+            .expect("closure frame must match push");
+        self.module.set_closure_captures(expr.id, frame.captures);
+
+        self.state.current_scope = saved_scope;
+        self.state.ret_mode = saved_ret_mode;
+        self.state.loop_depth = saved_loop_depth;
+        self.state.labels = saved_labels;
+        self.state.in_default_arg = saved_in_default_arg;
+        self.state.forbidden_default_params = saved_forbidden_params;
+
+        self.types.intern_function(FunctionTy {
+            type_param_count: 0,
+            params: fn_params,
+            is_variadic: arrow.params.rest.is_some(),
+            ret: ret_ty,
+            type_predicate,
+        })
+    }
+
+    /// Records a local variable/parameter capture across all enclosing closures whose scope does not contain `sym_id`.
+    fn record_local_capture(&mut self, sym_id: SymbolId, span: Span) {
+        if self.state.closure_stack.is_empty() {
+            return;
+        }
+        let sym = self.symbols.get(sym_id);
+        let SymbolKind::Variable {
+            binding,
+            is_global: false,
+        } = sym.kind
+        else {
+            return;
+        };
+        let decl_scope = sym.scope_id;
+        if decl_scope.is_dummy() {
+            return;
+        }
+        let mode = match binding {
+            BindingKind::Const | BindingKind::Using => CaptureMode::ByValue,
+            BindingKind::Let | BindingKind::Param | BindingKind::RestParam => CaptureMode::ByRef,
+        };
+
+        for frame in &mut self.state.closure_stack {
+            if !self
+                .symbols
+                .is_scope_descendant(decl_scope, frame.body_scope)
+                && frame.captured_locals.insert(sym_id)
+            {
+                frame.captures.push(CaptureInfo {
+                    target: CaptureTarget::Local(sym_id),
+                    mode,
+                    span,
+                });
+            }
+        }
+    }
+
+    /// Records a `this` receiver capture across all enclosing closures inside an instance method or constructor.
+    fn record_this_capture(&mut self, span: Span) {
+        if self.state.closure_stack.is_empty() {
+            return;
+        }
+        let Some(owner) = self.state.owner_type else {
+            return;
+        };
+        if owner.is_static {
+            return;
+        }
+        for frame in &mut self.state.closure_stack {
+            if !frame.captured_this {
+                frame.captured_this = true;
+                frame.captures.push(CaptureInfo {
+                    target: CaptureTarget::This {
+                        owner: owner.owner_sym,
+                        self_ty: owner.self_ty,
+                    },
+                    mode: CaptureMode::ByValue,
+                    span,
+                });
+            }
+        }
+    }
+}
+
+/// Returns `true` if `expr` should be deferred to Phase 2 in two-phase generic argument inference.
+fn is_deferred_contextual_arg(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Parenthesized(inner) => is_deferred_contextual_arg(inner),
+        ExprKind::ArrowFunction(_) => true,
+        ExprKind::Array(elems) if elems.is_empty() => true,
+        ExprKind::Literal(lit) if matches!(lit.kind, LiteralKind::Null) => true,
+        _ => false,
     }
 }
 

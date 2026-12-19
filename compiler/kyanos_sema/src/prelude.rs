@@ -30,12 +30,19 @@ pub struct PreludeSymbols {
     pub option_t: SymbolId,
     pub option_none: SymbolId,
     pub option_some: SymbolId,
+    pub option_is_some: SymbolId,
+    pub option_is_none: SymbolId,
+    pub option_unwrap: SymbolId,
+    pub option_unwrap_or: SymbolId,
 
     pub result: SymbolId,
     pub result_t: SymbolId,
     pub result_e: SymbolId,
     pub result_ok: SymbolId,
     pub result_err: SymbolId,
+    pub result_is_ok: SymbolId,
+    pub result_is_err: SymbolId,
+    pub result_unwrap: SymbolId,
     pub result_unwrap_or: SymbolId,
 
     pub string_type_sym: SymbolId,
@@ -52,12 +59,16 @@ pub struct PreludeSymbols {
     pub array_swap: SymbolId,
     pub array_as_span: SymbolId,
     pub array_as_readonly_span: SymbolId,
+    pub array_map: SymbolId,
+    pub array_map_u: SymbolId,
 
     pub readonly_array: SymbolId,
     pub readonly_array_t: SymbolId,
     pub readonly_array_length: SymbolId,
     pub readonly_array_slice: SymbolId,
     pub readonly_array_as_readonly_span: SymbolId,
+    pub readonly_array_map: SymbolId,
+    pub readonly_array_map_u: SymbolId,
 
     pub span: SymbolId,
     pub span_t: SymbolId,
@@ -77,7 +88,10 @@ pub struct PreludeSymbols {
     pub map_k: SymbolId,
     pub map_v: SymbolId,
     pub map_size: SymbolId,
+    pub map_set: SymbolId,
+    pub map_has: SymbolId,
     pub map_keys: SymbolId,
+    pub map_values: SymbolId,
     pub map_clear: SymbolId,
     pub map_delete: SymbolId,
 
@@ -85,10 +99,16 @@ pub struct PreludeSymbols {
     pub readonly_map_k: SymbolId,
     pub readonly_map_v: SymbolId,
     pub readonly_map_size: SymbolId,
+    pub readonly_map_has: SymbolId,
     pub readonly_map_keys: SymbolId,
+    pub readonly_map_values: SymbolId,
+
+    pub disposable: SymbolId,
+    pub disposable_dispose: SymbolId,
 
     pub console: SymbolId,
     pub console_type: SymbolId,
+    pub console_write: SymbolId,
     pub console_log: SymbolId,
 
     pub panic: SymbolId,
@@ -225,6 +245,43 @@ impl PreludeSymbols {
             )
             .expect("Prelude `Option.Some` must not collide");
 
+        let option_is_some = declare_builtin_method(
+            symbols,
+            types,
+            option,
+            option_member_scope,
+            "isSome",
+            &[],
+            types.bool(),
+        );
+        let option_is_none = declare_builtin_method(
+            symbols,
+            types,
+            option,
+            option_member_scope,
+            "isNone",
+            &[],
+            types.bool(),
+        );
+        let option_unwrap = declare_builtin_method(
+            symbols,
+            types,
+            option,
+            option_member_scope,
+            "unwrap",
+            &[],
+            option_t_ty,
+        );
+        let option_unwrap_or = declare_builtin_method(
+            symbols,
+            types,
+            option,
+            option_member_scope,
+            "unwrapOr",
+            &[("default", FnParamTy::required(option_t_ty))],
+            option_t_ty,
+        );
+
         symbols
             .bind_existing(prelude_scope, "None", option_none)
             .expect("Prelude `None` binding must not collide");
@@ -294,6 +351,33 @@ impl PreludeSymbols {
             )
             .expect("Prelude `Result.Err` must not collide");
 
+        let result_is_ok = declare_builtin_method(
+            symbols,
+            types,
+            result,
+            result_member_scope,
+            "isOk",
+            &[],
+            types.bool(),
+        );
+        let result_is_err = declare_builtin_method(
+            symbols,
+            types,
+            result,
+            result_member_scope,
+            "isErr",
+            &[],
+            types.bool(),
+        );
+        let result_unwrap = declare_builtin_method(
+            symbols,
+            types,
+            result,
+            result_member_scope,
+            "unwrap",
+            &[],
+            result_t_ty,
+        );
         let result_unwrap_or = declare_builtin_method(
             symbols,
             types,
@@ -484,7 +568,10 @@ impl PreludeSymbols {
             array,
             array_member_scope,
             "slice",
-            &[("start", FnParamTy::required(types.i32())), opt_end_param.clone()],
+            &[
+                ("start", FnParamTy::required(types.i32())),
+                opt_end_param.clone(),
+            ],
             array_self_ty,
         );
         let array_swap = declare_builtin_method(
@@ -518,6 +605,26 @@ impl PreludeSymbols {
             "asReadonlySpan",
             &[],
             array_ro_span_ret_ty,
+        );
+        let (array_map_u, array_map_u_ty) =
+            declare_builtin_type_param(symbols, types, array, "U", 0);
+        let array_map_cb_ty = types.intern_function(FunctionTy {
+            type_param_count: 0,
+            params: vec![FnParamTy::required(array_t_ty)],
+            is_variadic: false,
+            ret: array_map_u_ty,
+            type_predicate: None,
+        });
+        let array_map_ret_ty = types.intern_named(array, vec![array_map_u_ty]);
+        let array_map = declare_builtin_generic_method(
+            symbols,
+            types,
+            array,
+            array_member_scope,
+            "map",
+            vec![array_map_u],
+            &[("fn", FnParamTy::required(array_map_cb_ty))],
+            array_map_ret_ty,
         );
 
         let readonly_array_member_scope =
@@ -560,7 +667,10 @@ impl PreludeSymbols {
             readonly_array,
             readonly_array_member_scope,
             "slice",
-            &[("start", FnParamTy::required(types.i32())), opt_end_param.clone()],
+            &[
+                ("start", FnParamTy::required(types.i32())),
+                opt_end_param.clone(),
+            ],
             ro_arr_slice_ret_ty,
         );
         let ro_arr_span_ret_ty = types.intern_named(readonly_span, vec![readonly_array_t_ty]);
@@ -573,14 +683,29 @@ impl PreludeSymbols {
             &[],
             ro_arr_span_ret_ty,
         );
-
-        let span_length = declare_builtin_readonly_field(
+        let (readonly_array_map_u, readonly_array_map_u_ty) =
+            declare_builtin_type_param(symbols, types, readonly_array, "U", 0);
+        let readonly_array_map_cb_ty = types.intern_function(FunctionTy {
+            type_param_count: 0,
+            params: vec![FnParamTy::required(readonly_array_t_ty)],
+            is_variadic: false,
+            ret: readonly_array_map_u_ty,
+            type_predicate: None,
+        });
+        let readonly_array_map_ret_ty = types.intern_named(array, vec![readonly_array_map_u_ty]);
+        let readonly_array_map = declare_builtin_generic_method(
             symbols,
-            span,
-            span_member_scope,
-            "length",
-            types.i32(),
+            types,
+            readonly_array,
+            readonly_array_member_scope,
+            "map",
+            vec![readonly_array_map_u],
+            &[("fn", FnParamTy::required(readonly_array_map_cb_ty))],
+            readonly_array_map_ret_ty,
         );
+
+        let span_length =
+            declare_builtin_readonly_field(symbols, span, span_member_scope, "length", types.i32());
         if let SymbolKind::Struct { fields, .. } = &mut symbols.get_mut(span).kind {
             fields.push(span_length);
         }
@@ -591,7 +716,10 @@ impl PreludeSymbols {
             span,
             span_member_scope,
             "slice",
-            &[("start", FnParamTy::required(types.i32())), opt_end_param.clone()],
+            &[
+                ("start", FnParamTy::required(types.i32())),
+                opt_end_param.clone(),
+            ],
             span_slice_ret_ty,
         );
         let span_slice_view = declare_builtin_method(
@@ -600,7 +728,10 @@ impl PreludeSymbols {
             span,
             span_member_scope,
             "sliceView",
-            &[("start", FnParamTy::required(types.i32())), opt_end_param.clone()],
+            &[
+                ("start", FnParamTy::required(types.i32())),
+                opt_end_param.clone(),
+            ],
             span_self_ty,
         );
         let span_ro_ret_ty = types.intern_named(readonly_span, vec![span_t_ty]);
@@ -643,7 +774,10 @@ impl PreludeSymbols {
             readonly_span,
             readonly_span_member_scope,
             "slice",
-            &[("start", FnParamTy::required(types.i32())), opt_end_param.clone()],
+            &[
+                ("start", FnParamTy::required(types.i32())),
+                opt_end_param.clone(),
+            ],
             ro_span_slice_ret_ty,
         );
         let readonly_span_slice_view = declare_builtin_method(
@@ -689,6 +823,27 @@ impl PreludeSymbols {
 
         let map_size =
             declare_builtin_readonly_field(symbols, map, map_member_scope, "size", types.i32());
+        let map_set = declare_builtin_method(
+            symbols,
+            types,
+            map,
+            map_member_scope,
+            "set",
+            &[
+                ("key", FnParamTy::required(map_k_ty)),
+                ("value", FnParamTy::required(map_v_ty)),
+            ],
+            types.void(),
+        );
+        let map_has = declare_builtin_method(
+            symbols,
+            types,
+            map,
+            map_member_scope,
+            "has",
+            &[("key", FnParamTy::required(map_k_ty))],
+            types.bool(),
+        );
         let array_k_ty = types.intern_named(array, vec![map_k_ty]);
         let map_keys = declare_builtin_method(
             symbols,
@@ -698,6 +853,16 @@ impl PreludeSymbols {
             "keys",
             &[],
             array_k_ty,
+        );
+        let array_v_ty = types.intern_named(array, vec![map_v_ty]);
+        let map_values = declare_builtin_method(
+            symbols,
+            types,
+            map,
+            map_member_scope,
+            "values",
+            &[],
+            array_v_ty,
         );
         let map_clear = declare_builtin_method(
             symbols,
@@ -755,6 +920,15 @@ impl PreludeSymbols {
             "size",
             types.i32(),
         );
+        let readonly_map_has = declare_builtin_method(
+            symbols,
+            types,
+            readonly_map,
+            readonly_map_member_scope,
+            "has",
+            &[("key", FnParamTy::required(readonly_map_k_ty))],
+            types.bool(),
+        );
         let ro_map_array_k_ty = types.intern_named(array, vec![readonly_map_k_ty]);
         let readonly_map_keys = declare_builtin_method(
             symbols,
@@ -765,9 +939,51 @@ impl PreludeSymbols {
             &[],
             ro_map_array_k_ty,
         );
+        let ro_map_array_v_ty = types.intern_named(array, vec![readonly_map_v_ty]);
+        let readonly_map_values = declare_builtin_method(
+            symbols,
+            types,
+            readonly_map,
+            readonly_map_member_scope,
+            "values",
+            &[],
+            ro_map_array_v_ty,
+        );
 
         // ---------------------------------------------------------------------
-        // 7. console global object (`console.log(...args: Object[]): void`)
+        // 6.5. Disposable interface (`dispose(): void`)
+        // ---------------------------------------------------------------------
+        let disposable_member_scope =
+            symbols.create_scope(ScopeKind::Type(SymbolId::DUMMY), Some(prelude_scope));
+        let disposable = symbols
+            .declare(
+                prelude_scope,
+                builtin_symbol(
+                    "Disposable",
+                    SymbolKind::Interface {
+                        type_params: Vec::new(),
+                        member_scope: disposable_member_scope,
+                        extends: Vec::new(),
+                        index_signatures: Vec::new(),
+                    },
+                ),
+            )
+            .expect("Prelude `Disposable` must not collide");
+        symbols.scope_mut(disposable_member_scope).kind = ScopeKind::Type(disposable);
+        let disposable_ty = types.intern_named(disposable, Vec::new());
+        symbols.get_mut(disposable).ty = Some(disposable_ty);
+        let disposable_dispose = declare_builtin_method(
+            symbols,
+            types,
+            disposable,
+            disposable_member_scope,
+            "dispose",
+            &[],
+            types.void(),
+        );
+
+        // ---------------------------------------------------------------------
+        // 7. console global object (`console.write(value: Object): void`, `console.log(...args: Object[]): void`)
         // ---------------------------------------------------------------------
         let console_member_scope =
             symbols.create_scope(ScopeKind::Type(SymbolId::DUMMY), Some(prelude_scope));
@@ -784,6 +1000,16 @@ impl PreludeSymbols {
         symbols.scope_mut(console_member_scope).kind = ScopeKind::Type(console_type);
         let console_ty = types.intern_named(console_type, Vec::new());
         symbols.get_mut(console_type).ty = Some(console_ty);
+
+        let console_write = declare_builtin_method(
+            symbols,
+            types,
+            console_type,
+            console_member_scope,
+            "write",
+            &[("value", FnParamTy::required(object_ty))],
+            types.void(),
+        );
 
         let object_array_ty = types.intern_named(array, vec![object_ty]);
         let console_log = declare_builtin_method(
@@ -868,11 +1094,18 @@ impl PreludeSymbols {
             option_t,
             option_none,
             option_some,
+            option_is_some,
+            option_is_none,
+            option_unwrap,
+            option_unwrap_or,
             result,
             result_t,
             result_e,
             result_ok,
             result_err,
+            result_is_ok,
+            result_is_err,
+            result_unwrap,
             result_unwrap_or,
             string_type_sym,
             string_member_scope,
@@ -887,11 +1120,15 @@ impl PreludeSymbols {
             array_swap,
             array_as_span,
             array_as_readonly_span,
+            array_map,
+            array_map_u,
             readonly_array,
             readonly_array_t,
             readonly_array_length,
             readonly_array_slice,
             readonly_array_as_readonly_span,
+            readonly_array_map,
+            readonly_array_map_u,
             span,
             span_t,
             span_length,
@@ -908,16 +1145,24 @@ impl PreludeSymbols {
             map_k,
             map_v,
             map_size,
+            map_set,
+            map_has,
             map_keys,
+            map_values,
             map_clear,
             map_delete,
             readonly_map,
             readonly_map_k,
             readonly_map_v,
             readonly_map_size,
+            readonly_map_has,
             readonly_map_keys,
+            readonly_map_values,
+            disposable,
+            disposable_dispose,
             console,
             console_type,
+            console_write,
             console_log,
             panic,
         }
@@ -1181,12 +1426,37 @@ fn declare_builtin_readonly_field(
         .expect("Prelude built-in field must not collide")
 }
 
+/// Declares a non-generic built-in method on `owner` inside `member_scope`.
 fn declare_builtin_method(
     symbols: &mut SymbolTable,
     types: &mut TypeInterner,
     owner: SymbolId,
     member_scope: ScopeId,
     name: &str,
+    params: &[(&str, FnParamTy)],
+    ret: TyId,
+) -> SymbolId {
+    declare_builtin_generic_method(
+        symbols,
+        types,
+        owner,
+        member_scope,
+        name,
+        Vec::new(),
+        params,
+        ret,
+    )
+}
+
+/// Declares a built-in (optionally generic) method on `owner` inside `member_scope`.
+#[allow(clippy::too_many_arguments)]
+fn declare_builtin_generic_method(
+    symbols: &mut SymbolTable,
+    types: &mut TypeInterner,
+    owner: SymbolId,
+    member_scope: ScopeId,
+    name: &str,
+    type_params: Vec<SymbolId>,
     params: &[(&str, FnParamTy)],
     ret: TyId,
 ) -> SymbolId {
@@ -1214,7 +1484,7 @@ fn declare_builtin_method(
     }
 
     let sig = types.intern_function(FunctionTy {
-        type_param_count: 0,
+        type_param_count: type_params.len(),
         params: fn_params,
         is_variadic: false,
         ret,
@@ -1231,7 +1501,7 @@ fn declare_builtin_method(
                     is_static: false,
                     is_async: false,
                     is_private_ident: false,
-                    type_params: Vec::new(),
+                    type_params,
                     params: param_syms,
                     body_scope: None,
                 },

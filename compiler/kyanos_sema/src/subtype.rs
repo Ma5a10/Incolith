@@ -8,8 +8,12 @@
 
 use std::collections::{HashMap, HashSet};
 
+use kyanos_ast::Span;
+use kyanos_diag::{DiagnosticBag, FileId};
+
+use crate::diagnostic;
 use crate::prelude::PreludeSymbols;
-use crate::resolve::substitute_type_with_self;
+use crate::resolve::{substitute_type, substitute_type_with_self};
 use crate::symbol::{SymbolId, SymbolKind, SymbolTable, Visibility};
 use crate::types::{FunctionTy, PrimitiveTy, Ty, TyId, TypeInterner};
 
@@ -65,11 +69,44 @@ pub(crate) fn is_assignable_with_assumptions(
     // C#-style separation: raw pointers (`*T`, `*const T`, `rawptr`) and second-class
     // borrow types (`&T`, `&const T`, `Span<T>`, `ReadonlySpan<T>`) do not box into `Object`.
     if to == prelude.object_ty {
+        if let Ty::TypeParam { symbol: tp_sym, .. } = types.get(from) {
+            if let SymbolKind::TypeParam {
+                constraint: Some(bound),
+                ..
+            } = symbols.get(*tp_sym).kind
+            {
+                assumptions.insert((from, to));
+                let ok =
+                    is_assignable_with_assumptions(types, symbols, prelude, bound, to, assumptions);
+                if !ok {
+                    assumptions.remove(&(from, to));
+                }
+                return ok;
+            }
+            return true;
+        }
         return !matches!(
             types.get(from),
             Ty::Primitive(PrimitiveTy::Void | PrimitiveTy::Never | PrimitiveTy::Rawptr)
                 | Ty::Pointer { .. }
         ) && !prelude.is_second_class_borrow(types, from);
+    }
+
+    if let Ty::TypeParam { symbol: tp_sym, .. } = types.get(from) {
+        let bound_opt = match symbols.get(*tp_sym).kind {
+            SymbolKind::TypeParam { constraint, .. } => constraint,
+            _ => None,
+        };
+        if let Some(bound) = bound_opt {
+            assumptions.insert((from, to));
+            let ok =
+                is_assignable_with_assumptions(types, symbols, prelude, bound, to, assumptions);
+            if !ok {
+                assumptions.remove(&(from, to));
+            }
+            return ok;
+        }
+        return false;
     }
 
     if let Ty::Named {
@@ -1892,6 +1929,82 @@ fn is_interface_ty(symbols: &SymbolTable, types: &TypeInterner, ty: TyId) -> boo
 /// Returns `true` if `sym` is a numeric-only `enum` declaration without payloads.
 fn is_numeric_only_enum(symbols: &SymbolTable, sym: SymbolId) -> bool {
     numeric_enum_tag_type(symbols, sym).is_some()
+}
+
+/// Validates that concrete `arg_tys` satisfy every `T extends Bound` constraint in `type_params`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_generic_bounds(
+    types: &mut TypeInterner,
+    symbols: &SymbolTable,
+    prelude: &PreludeSymbols,
+    diagnostics: &mut DiagnosticBag,
+    file_id: FileId,
+    owner_name: &str,
+    type_params: &[SymbolId],
+    arg_tys: &[TyId],
+    span: Span,
+) {
+    if type_params.is_empty() || arg_tys.is_empty() {
+        return;
+    }
+    let mut subst = HashMap::with_capacity(type_params.len());
+    for (&tp_id, &arg_ty) in type_params.iter().zip(arg_tys.iter()) {
+        subst.insert(tp_id, arg_ty);
+    }
+
+    for (&tp_id, &arg_ty) in type_params.iter().zip(arg_tys.iter()) {
+        if arg_ty.is_dummy() || types.is_error(arg_ty) {
+            continue;
+        }
+        let tp_sym = symbols.get(tp_id);
+        let SymbolKind::TypeParam {
+            constraint: Some(raw_bound),
+            ..
+        } = tp_sym.kind
+        else {
+            continue;
+        };
+        if raw_bound.is_dummy() || types.is_error(raw_bound) {
+            continue;
+        }
+        let bound_ty = substitute_type(types, raw_bound, &subst);
+        if types.is_error(bound_ty) {
+            continue;
+        }
+        if !is_assignable(types, symbols, prelude, arg_ty, bound_ty) {
+            let arg_str = types.format_ty(arg_ty, symbols);
+            let bound_str = types.format_ty(bound_ty, symbols);
+            let mut diag = diagnostic::generic_argument_error(
+                file_id,
+                span,
+                format!(
+                    "Type `{}` does not satisfy constraint `{}` for type parameter `{}` of `{}`",
+                    arg_str, bound_str, tp_sym.name, owner_name
+                ),
+            );
+            if let Ty::Named {
+                symbol: iface_sym,
+                type_args: iface_args,
+            } = types.get(bound_ty).clone()
+            {
+                if matches!(symbols.get(iface_sym).kind, SymbolKind::Interface { .. }) {
+                    if let Err(reasons) = check_interface_conformance(
+                        types,
+                        symbols,
+                        prelude,
+                        arg_ty,
+                        iface_sym,
+                        &iface_args,
+                    ) {
+                        for reason in reasons.into_iter().take(2) {
+                            diag = diag.with_note(reason);
+                        }
+                    }
+                }
+            }
+            diagnostics.push(diag);
+        }
+    }
 }
 
 /// Returns the backing integer tag type if `sym` is a numeric-only `enum` declaration.

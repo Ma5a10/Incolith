@@ -22,7 +22,7 @@ use kyanos_ast::Program;
 use kyanos_diag::{Diagnostic, DiagnosticBag, FileId};
 
 pub use diagnostic::SemaErrorCode;
-pub use model::{CaptureInfo, CaptureMode, ModuleSema, Resolution, SemanticModel};
+pub use model::{CaptureInfo, CaptureMode, CaptureTarget, ModuleSema, Resolution, SemanticModel};
 pub use prelude::PreludeSymbols;
 pub use symbol::{
     BindingKind, DuplicateBindingError, ModuleId, Scope, ScopeId, ScopeKind, Symbol, SymbolId,

@@ -142,6 +142,8 @@ pub(crate) fn resolve_module<'a>(
         type_alias_states: HashMap::new(),
         type_alias_stack: Vec::new(),
         reported_alias_cycles: HashSet::new(),
+        pending_bound_checks: Vec::new(),
+        check_bounds_immediately: false,
     };
 
     resolver.run(program);
@@ -182,6 +184,8 @@ pub(crate) fn resolve_type_in_scope(
         type_alias_states: HashMap::new(),
         type_alias_stack: Vec::new(),
         reported_alias_cycles: HashSet::new(),
+        pending_bound_checks: Vec::new(),
+        check_bounds_immediately: true,
     };
     let ty_id = resolver.resolve_type(ast_ty, scope, owner_ctx);
     check_object_safe_type(
@@ -251,6 +255,8 @@ pub(crate) fn resolve_type_args_in_scope(
         type_alias_states: HashMap::new(),
         type_alias_stack: Vec::new(),
         reported_alias_cycles: HashSet::new(),
+        pending_bound_checks: Vec::new(),
+        check_bounds_immediately: true,
     };
     let resolved = resolver.resolve_type_args(
         target_name,
@@ -329,6 +335,8 @@ struct Resolver<'a, 'b> {
     type_alias_states: HashMap<SymbolId, AliasState>,
     type_alias_stack: Vec<SymbolId>,
     reported_alias_cycles: HashSet<SymbolId>,
+    pending_bound_checks: Vec<(String, Vec<SymbolId>, Vec<TyId>, Span)>,
+    check_bounds_immediately: bool,
 }
 
 impl<'a, 'b> Resolver<'a, 'b> {
@@ -351,6 +359,7 @@ impl<'a, 'b> Resolver<'a, 'b> {
             let span = self.symbols.get(alias_id).span;
             self.resolve_type_alias(alias_id, span);
         }
+        self.check_cyclic_type_param_constraints();
 
         // Stage 2.3: Resolve class/struct/interface inheritance & implements, then check cycles.
         self.resolve_inheritance_clauses(program);
@@ -365,6 +374,9 @@ impl<'a, 'b> Resolver<'a, 'b> {
 
         // Stage 2.6: Enforce Rust-style interface object safety on dynamic type positions.
         self.check_dynamic_interface_object_safety(program);
+
+        // Stage 2.7: Validate generic type argument bounds and default type parameter bounds.
+        self.check_generic_constraints();
     }
 
     // -------------------------------------------------------------------------
@@ -2548,6 +2560,7 @@ impl<'a, 'b> Resolver<'a, 'b> {
             }
         }
 
+        let mut declared_tps = Vec::with_capacity(declared.len());
         for (tp_id, tp) in declared {
             let constraint_ty = tp
                 .constraint
@@ -2566,7 +2579,9 @@ impl<'a, 'b> Resolver<'a, 'b> {
                 *constraint = constraint_ty;
                 *default = default_ty;
             }
+            declared_tps.push(tp_id);
         }
+        self.validate_owner_type_param_list(&declared_tps);
 
         (tp_scope, tp_list.params.len())
     }
@@ -2783,7 +2798,243 @@ impl<'a, 'b> Resolver<'a, 'b> {
             resolved.push(arg_ty);
         }
 
+        if self.check_bounds_immediately {
+            crate::subtype::check_generic_bounds(
+                self.types,
+                self.symbols,
+                self.prelude,
+                self.diagnostics,
+                self.file_id,
+                target_name,
+                type_params,
+                &resolved,
+                err_span,
+            );
+        } else {
+            self.pending_bound_checks.push((
+                target_name.to_string(),
+                type_params.to_vec(),
+                resolved.clone(),
+                err_span,
+            ));
+        }
+
         resolved
+    }
+
+    // -------------------------------------------------------------------------
+    // Stage 2.2 & 2.7 Helpers: Type Parameter Cycle & Bound Validation
+    // -------------------------------------------------------------------------
+
+    /// Collects all generic declaration and member `(owner_name, type_params)` pairs in deterministic order.
+    fn collect_generic_owners(&self) -> Vec<(String, Vec<SymbolId>)> {
+        let mut owners = Vec::new();
+        for &sym_id in &self.collected.ordered_decls {
+            let sym = self.symbols.get(sym_id);
+            let tps = match &sym.kind {
+                SymbolKind::Struct { type_params, .. }
+                | SymbolKind::Class { type_params, .. }
+                | SymbolKind::Interface { type_params, .. }
+                | SymbolKind::Enum { type_params, .. }
+                | SymbolKind::TypeAlias { type_params, .. }
+                | SymbolKind::Function { type_params, .. } => type_params,
+                _ => continue,
+            };
+            if !tps.is_empty() {
+                owners.push((sym.name.clone(), tps.clone()));
+            }
+        }
+
+        let mut member_entries: Vec<(Span, SymbolId)> = self
+            .collected
+            .member_symbols
+            .iter()
+            .map(|(&span, &id)| (span, id))
+            .collect();
+        member_entries.sort_by_key(|(span, id)| (span.start, span.end, id.as_u32()));
+        for (_, sym_id) in member_entries {
+            let sym = self.symbols.get(sym_id);
+            let tps = match &sym.kind {
+                SymbolKind::Method { type_params, .. }
+                | SymbolKind::Function { type_params, .. } => type_params,
+                _ => continue,
+            };
+            if !tps.is_empty() {
+                owners.push((sym.name.clone(), tps.clone()));
+            }
+        }
+        owners
+    }
+
+    /// Detects cyclic constraints and illegal self/forward defaults across all collected generic owners.
+    fn check_cyclic_type_param_constraints(&mut self) {
+        let owners = self.collect_generic_owners();
+        for (_, tps) in owners {
+            self.validate_owner_type_param_list(&tps);
+        }
+    }
+
+    /// Checks a single type parameter list for constraint cycles (`T extends U, U extends T`) and invalid default references.
+    fn validate_owner_type_param_list(&mut self, type_params: &[SymbolId]) {
+        if type_params.is_empty() {
+            return;
+        }
+        let tp_set: HashSet<SymbolId> = type_params.iter().copied().collect();
+
+        // 1. Detect self/forward references in default type arguments (`<T = T>`, `<T = Box<T>>`, `<T = U, U = int>`).
+        for (idx, &tp_id) in type_params.iter().enumerate() {
+            let def_opt = match self.symbols.get(tp_id).kind {
+                SymbolKind::TypeParam { default, .. } => default,
+                _ => None,
+            };
+            if let Some(def_ty) = def_opt {
+                let forbidden: HashSet<SymbolId> = type_params[idx..].iter().copied().collect();
+                if ty_references_any_type_param(self.types, def_ty, &forbidden) {
+                    let tp_sym = self.symbols.get(tp_id);
+                    let tp_name = tp_sym.name.clone();
+                    let tp_span = tp_sym.span;
+                    self.diagnostics.push(diagnostic::generic_argument_error(
+                        self.file_id,
+                        tp_span,
+                        format!(
+                            "Default type argument for `{}` cannot reference `{}` or a subsequent type parameter",
+                            tp_name, tp_name
+                        ),
+                    ));
+                    if let SymbolKind::TypeParam { default, .. } =
+                        &mut self.symbols.get_mut(tp_id).kind
+                    {
+                        *default = Some(self.types.error());
+                    }
+                }
+            }
+        }
+
+        // 2. Detect direct/mutual `TypeParam` constraint cycles (`<T extends T>`, `<T extends U, U extends T>`).
+        let mut visited: HashSet<SymbolId> = HashSet::new();
+        for &start_tp in type_params {
+            if visited.contains(&start_tp) {
+                continue;
+            }
+            let mut chain: Vec<SymbolId> = Vec::new();
+            let mut on_chain: HashSet<SymbolId> = HashSet::new();
+            let mut cursor = Some(start_tp);
+            while let Some(curr) = cursor {
+                if on_chain.contains(&curr) {
+                    let start_pos = chain.iter().position(|&id| id == curr).unwrap_or(0);
+                    let mut names: Vec<String> = chain[start_pos..]
+                        .iter()
+                        .map(|&id| self.symbols.get(id).name.clone())
+                        .collect();
+                    names.push(self.symbols.get(curr).name.clone());
+                    let err_span = self.symbols.get(curr).span;
+                    self.diagnostics.push(diagnostic::generic_argument_error(
+                        self.file_id,
+                        err_span,
+                        format!(
+                            "Cyclic type parameter constraint detected: `{}`",
+                            names.join(" -> ")
+                        ),
+                    ));
+                    // Break the cycle on the last node in the cycle so subtyping terminates safely.
+                    if let Some(&cycle_tail) = chain.last() {
+                        if let SymbolKind::TypeParam { constraint, .. } =
+                            &mut self.symbols.get_mut(cycle_tail).kind
+                        {
+                            *constraint = None;
+                        }
+                    }
+                    break;
+                }
+                if !visited.insert(curr) {
+                    break;
+                }
+                chain.push(curr);
+                on_chain.insert(curr);
+                let next_constraint = match self.symbols.get(curr).kind {
+                    SymbolKind::TypeParam { constraint, .. } => constraint,
+                    _ => None,
+                };
+                cursor = next_constraint.and_then(|c_ty| match self.types.get(c_ty) {
+                    Ty::TypeParam { symbol, .. } if tp_set.contains(symbol) => Some(*symbol),
+                    _ => None,
+                });
+            }
+        }
+    }
+
+    /// Stage 2.7: validates all recorded Pass 2 generic instantiations and default type parameter bounds.
+    fn check_generic_constraints(&mut self) {
+        let pending = std::mem::take(&mut self.pending_bound_checks);
+        for (owner_name, type_params, arg_tys, span) in pending {
+            crate::subtype::check_generic_bounds(
+                self.types,
+                self.symbols,
+                self.prelude,
+                self.diagnostics,
+                self.file_id,
+                &owner_name,
+                &type_params,
+                &arg_tys,
+                span,
+            );
+        }
+
+        let owners = self.collect_generic_owners();
+        for (owner_name, type_params) in owners {
+            for (idx, &tp_id) in type_params.iter().enumerate() {
+                let (tp_name, tp_span, bound_opt, def_opt) = {
+                    let tp_sym = self.symbols.get(tp_id);
+                    match tp_sym.kind {
+                        SymbolKind::TypeParam {
+                            constraint,
+                            default,
+                            ..
+                        } => (tp_sym.name.clone(), tp_sym.span, constraint, default),
+                        _ => continue,
+                    }
+                };
+                let (Some(raw_bound), Some(def_ty)) = (bound_opt, def_opt) else {
+                    continue;
+                };
+                if raw_bound.is_dummy()
+                    || def_ty.is_dummy()
+                    || self.types.is_error(raw_bound)
+                    || self.types.is_error(def_ty)
+                {
+                    continue;
+                }
+                let mut subst = HashMap::with_capacity(idx + 1);
+                for &prev_tp in &type_params[..idx] {
+                    if let Some(prev_ty) = self.symbols.get(prev_tp).ty {
+                        subst.insert(prev_tp, prev_ty);
+                    }
+                }
+                subst.insert(tp_id, def_ty);
+                let bound_ty = substitute_type(self.types, raw_bound, &subst);
+                if self.types.is_error(bound_ty) {
+                    continue;
+                }
+                if !crate::subtype::is_assignable(
+                    self.types,
+                    self.symbols,
+                    self.prelude,
+                    def_ty,
+                    bound_ty,
+                ) {
+                    let def_str = self.types.format_ty(def_ty, self.symbols);
+                    let bound_str = self.types.format_ty(bound_ty, self.symbols);
+                    self.diagnostics.push(diagnostic::generic_argument_error(
+                        self.file_id,
+                        tp_span,
+                        format!(
+                            "Default type `{}` does not satisfy constraint `{}` for type parameter `{}` of `{}`",
+                            def_str, bound_str, tp_name, owner_name
+                        ),
+                    ));
+                }
+            }
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -3652,5 +3903,47 @@ pub(crate) fn eval_const_int_in_scope<'a>(
             res
         }
         _ => Err(ConstEvalError::NonConstant),
+    }
+}
+
+/// Returns `true` if `ty_id` references any type parameter symbol contained in `forbidden`.
+fn ty_references_any_type_param(
+    types: &TypeInterner,
+    ty_id: TyId,
+    forbidden: &HashSet<SymbolId>,
+) -> bool {
+    if ty_id.is_dummy() || forbidden.is_empty() {
+        return false;
+    }
+    match types.get(ty_id) {
+        Ty::TypeParam { symbol, .. } => forbidden.contains(symbol),
+        Ty::Pointer { elem, .. } | Ty::Reference { elem, .. } | Ty::FixedArray { elem, .. } => {
+            ty_references_any_type_param(types, *elem, forbidden)
+        }
+        Ty::Tuple(elems) => elems
+            .iter()
+            .any(|&e| ty_references_any_type_param(types, e, forbidden)),
+        Ty::AnonymousStruct { fields, methods } => {
+            fields
+                .iter()
+                .any(|f| ty_references_any_type_param(types, f.ty, forbidden))
+                || methods
+                    .iter()
+                    .any(|m| ty_references_any_type_param(types, m.sig, forbidden))
+        }
+        Ty::Function(func) => {
+            func.params
+                .iter()
+                .any(|p| ty_references_any_type_param(types, p.ty, forbidden))
+                || ty_references_any_type_param(types, func.ret, forbidden)
+                || func
+                    .type_predicate
+                    .as_ref()
+                    .is_some_and(|p| ty_references_any_type_param(types, p.target_ty, forbidden))
+        }
+        Ty::Named { type_args, .. } => type_args
+            .iter()
+            .any(|&a| ty_references_any_type_param(types, a, forbidden)),
+        Ty::Primitive(_) | Ty::SelfType | Ty::IntLiteral(_) | Ty::TypeVar(_) | Ty::Error => false,
     }
 }

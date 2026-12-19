@@ -7,7 +7,8 @@
 use kyanos_ast::{NodeId, Span};
 use kyanos_diag::FileId;
 use kyanos_sema::{
-    CaptureInfo, CaptureMode, ModuleId, PrimitiveTy, Resolution, SemanticModel, SymbolId,
+    CaptureInfo, CaptureMode, CaptureTarget, ModuleId, PrimitiveTy, Resolution, SemanticModel,
+    SymbolId,
 };
 
 #[test]
@@ -82,7 +83,7 @@ fn test_mutating_methods_generic_instantiations_and_captures() {
     mod_sema.set_closure_captures(
         n6,
         vec![CaptureInfo {
-            symbol: SymbolId::new(3),
+            target: CaptureTarget::Local(SymbolId::new(3)),
             mode: CaptureMode::ByRef,
             span: Span::new(10, 15),
         }],

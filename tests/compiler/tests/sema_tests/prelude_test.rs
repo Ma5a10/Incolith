@@ -24,10 +24,38 @@ fn test_prelude_registers_core_types_and_members() {
     assert_eq!(symbols.lookup(scope, "Option"), Some(prelude.option));
     assert_eq!(symbols.lookup(scope, "None"), Some(prelude.option_none));
     assert_eq!(symbols.lookup(scope, "Some"), Some(prelude.option_some));
+    assert_eq!(
+        symbols.lookup_member(prelude.option, "isSome"),
+        Some(prelude.option_is_some)
+    );
+    assert_eq!(
+        symbols.lookup_member(prelude.option, "isNone"),
+        Some(prelude.option_is_none)
+    );
+    assert_eq!(
+        symbols.lookup_member(prelude.option, "unwrap"),
+        Some(prelude.option_unwrap)
+    );
+    assert_eq!(
+        symbols.lookup_member(prelude.option, "unwrapOr"),
+        Some(prelude.option_unwrap_or)
+    );
 
     assert_eq!(symbols.lookup(scope, "Result"), Some(prelude.result));
     assert_eq!(symbols.lookup(scope, "Ok"), Some(prelude.result_ok));
     assert_eq!(symbols.lookup(scope, "Err"), Some(prelude.result_err));
+    assert_eq!(
+        symbols.lookup_member(prelude.result, "isOk"),
+        Some(prelude.result_is_ok)
+    );
+    assert_eq!(
+        symbols.lookup_member(prelude.result, "isErr"),
+        Some(prelude.result_is_err)
+    );
+    assert_eq!(
+        symbols.lookup_member(prelude.result, "unwrap"),
+        Some(prelude.result_unwrap)
+    );
     assert_eq!(
         symbols.lookup_member(prelude.result, "unwrapOr"),
         Some(prelude.result_unwrap_or)
@@ -61,6 +89,42 @@ fn test_prelude_registers_core_types_and_members() {
         Some(prelude.array_swap)
     );
     assert_eq!(
+        symbols.lookup_member(prelude.array, "map"),
+        Some(prelude.array_map)
+    );
+    assert_eq!(
+        symbols.lookup_member(prelude.readonly_array, "map"),
+        Some(prelude.readonly_array_map)
+    );
+    assert_eq!(
+        symbols.lookup_member(prelude.map, "set"),
+        Some(prelude.map_set)
+    );
+    assert_eq!(
+        symbols.lookup_member(prelude.map, "has"),
+        Some(prelude.map_has)
+    );
+    assert_eq!(
+        symbols.lookup_member(prelude.map, "values"),
+        Some(prelude.map_values)
+    );
+    assert_eq!(
+        symbols.lookup_member(prelude.readonly_map, "has"),
+        Some(prelude.readonly_map_has)
+    );
+    assert_eq!(
+        symbols.lookup_member(prelude.readonly_map, "values"),
+        Some(prelude.readonly_map_values)
+    );
+    assert_eq!(
+        symbols.lookup(scope, "Disposable"),
+        Some(prelude.disposable)
+    );
+    assert_eq!(
+        symbols.lookup_member(prelude.disposable, "dispose"),
+        Some(prelude.disposable_dispose)
+    );
+    assert_eq!(
         symbols.get(prelude.array_length).ty,
         Some(types.i32()),
         "Array<T>.length must be int (i32)"
@@ -77,6 +141,10 @@ fn test_prelude_registers_core_types_and_members() {
     );
 
     assert_eq!(symbols.lookup(scope, "console"), Some(prelude.console));
+    assert_eq!(
+        symbols.lookup_member(prelude.console_type, "write"),
+        Some(prelude.console_write)
+    );
     assert_eq!(
         symbols.lookup_member(prelude.console_type, "log"),
         Some(prelude.console_log)
@@ -175,5 +243,32 @@ fn test_prelude_function_signatures() {
             assert_eq!(func.ret, model.types.never());
         }
         other => panic!("expected FunctionTy for panic, got {:?}", other),
+    }
+
+    // Verify console.write(value: Object): void
+    let write_ty = model.symbols.get(model.prelude.console_write).ty.unwrap();
+    match model.types.get(write_ty) {
+        Ty::Function(func) => {
+            assert_eq!(func.params.len(), 1);
+            assert!(!func.params[0].is_optional);
+            assert!(!func.params[0].is_rest);
+            assert_eq!(func.params[0].ty, model.prelude.object_ty);
+            assert_eq!(func.ret, model.types.void());
+        }
+        other => panic!("expected FunctionTy for console.write, got {:?}", other),
+    }
+
+    // Verify Array<T>.map<U>(fn: (item: T) => U): U[]
+    let map_ty = model.symbols.get(model.prelude.array_map).ty.unwrap();
+    match model.types.get(map_ty) {
+        Ty::Function(func) => {
+            assert_eq!(func.type_param_count, 1);
+            assert_eq!(func.params.len(), 1);
+            assert_eq!(
+                model.prelude.as_array(&model.types, func.ret),
+                Some(model.symbols.get(model.prelude.array_map_u).ty.unwrap())
+            );
+        }
+        other => panic!("expected FunctionTy for Array.map, got {:?}", other),
     }
 }

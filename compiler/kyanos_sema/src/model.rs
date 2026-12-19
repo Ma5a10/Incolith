@@ -47,10 +47,19 @@ pub enum CaptureMode {
     ByRef,
 }
 
-/// Captured outer variable recorded for an arrow-function expression.
+/// Entity targeted by a closure capture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CaptureTarget {
+    /// Captured outer local variable or parameter.
+    Local(SymbolId),
+    /// Captured enclosing `this` receiver (`ByValue` snapshot in `struct`, reference in `class`).
+    This { owner: SymbolId, self_ty: TyId },
+}
+
+/// Captured outer variable or receiver recorded for an arrow-function expression.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CaptureInfo {
-    pub symbol: SymbolId,
+    pub target: CaptureTarget,
     pub mode: CaptureMode,
     pub span: Span,
 }
@@ -187,6 +196,15 @@ impl ModuleSema {
             return None;
         }
         self.generic_instantiations.get(&id).map(Vec::as_slice)
+    }
+
+    /// Returns a mutable reference to the concrete generic type arguments recorded for AST node `id`.
+    #[inline]
+    pub fn generic_instantiation_mut(&mut self, id: NodeId) -> Option<&mut Vec<TyId>> {
+        if id.is_dummy() {
+            return None;
+        }
+        self.generic_instantiations.get_mut(&id)
     }
 
     /// Records outer variable captures collected for an arrow-function AST node `id`.

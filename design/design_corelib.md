@@ -47,7 +47,7 @@ flowchart BT
 
 | メソッド         | Kyanos シグネチャ                   | 説明                                                                                                             |
 | :--------------- | :---------------------------------- | :--------------------------------------------------------------------------------------------------------------- |
-| `.equals()`      | `public equals(obj: Object?): bool` | 指定したオブジェクトが現在のオブジェクトと等しいかどうかを判定する。既定実装は参照同一性比較（値型では値比較）。 |
+| `.equals()`      | `public equals(other: Object): bool` | 指定したオブジェクトが現在のオブジェクトと等しいかどうかを判定する。既定実装は参照同一性比較（値型では値比較）。 |
 | `.getHashCode()` | `public getHashCode(): int`         | 現在のオブジェクトのハッシュコードを返す（`Map` のキー計算等で使用）。                                           |
 | `.toString()`    | `public toString(): string`         | 現在のオブジェクトの文字列表現を返す。テンプレート文字列 `` `${expr}` `` の脱糖先および `console.log` / `console.write` 出力で使用。 |
 
@@ -67,7 +67,7 @@ flowchart BT
 
 | メソッド         | シグネチャ（型 `P` に対して）       | 説明                                                                         |
 | :--------------- | :---------------------------------- | :--------------------------------------------------------------------------- |
-| `.equals()`      | `public equals(obj: Object?): bool` | 値による等価比較（同一型同士はオーバーロード／静的解決で非ボックス化比較）   |
+| `.equals()`      | `public equals(other: Object): bool` | 値による等価比較（同一型同士はオーバーロード／静的解決で非ボックス化比較）   |
 | `.getHashCode()` | `public getHashCode(): int`         | 値からハッシュコードを算出                                                   |
 | `.toString()`    | `public toString(): string`         | 数値・真偽値・文字を標準文字列表現へ変換（例: `42.toString()` $\to$ `"42"`） |
 
@@ -174,7 +174,7 @@ enum Result<T, E> {
 | `.push()`  | `public push(item: T): void`               | 末尾に要素を追加する                                                                  |
 | `.pop()`   | `public pop(): T?`                         | 末尾要素を取り出して返す。空配列の場合は `None`                                       |
 | `.slice()` | `public slice(start: int, end?: int): T[]` | 指定範囲をシャローコピーした新しい動的配列 `T[]` を返す                               |
-| `.map()`   | `public map<U>(fn: (item: T) => U): U[]`   | 各要素にコールバック関数を適用した新しい配列 `U[]` を返す（アロー関数文脈推論の対象） |
+| `.map()`   | `public map<U>(fn: (item: T) => U): U[]`   | 各要素にコールバック関数を適用した新しい配列 `U[]` を返す（アロー関数文脈推論の対象、`ReadonlyArray<T>` でも同一シグネチャを提供） |
 
 ### 6.2 固定長配列 `T[N]`（スタック値型・C-ABI 互換）
 
@@ -209,10 +209,10 @@ enum Result<T, E> {
 | メソッド    | シグネチャ                              | 説明                                               |
 | :---------- | :-------------------------------------- | :------------------------------------------------- |
 | `.set()`    | `public set(key: K, value: V): void`    | 指定キーに対する値を追加または上書きする           |
-| `.has()`    | `public has(key: K): bool`              | 指定キーが存在するかを判定する                     |
+| `.has()`    | `public has(key: K): bool`              | 指定キーが存在するかを判定する（`ReadonlyMap<K, V>` でも提供） |
 | `.delete()` | `public delete(key: K): bool`           | 指定キーを削除し、削除が行われた場合 `true` を返す |
-| `.keys()`   | `public keys(): K[]`                    | 登録されている全キーを新しい配列 `K[]` として返す  |
-| `.values()` | `public values(): V[]`                  | 登録されている全値を新しい配列 `V[]` として返す    |
+| `.keys()`   | `public keys(): K[]`                    | 登録されている全キーを新しい配列 `K[]` として返す（`ReadonlyMap<K, V>` でも提供） |
+| `.values()` | `public values(): V[]`                  | 登録されている全値を新しい配列 `V[]` として返す（`ReadonlyMap<K, V>` でも提供） |
 | `.clear()`  | `public clear(): void`                  | 全要素を削除する                                   |
 
 ---
@@ -292,8 +292,8 @@ interface Disposable {
 
 | メソッド          | シグネチャ                           | 説明                                                                       |
 | :---------------- | :----------------------------------- | :------------------------------------------------------------------------- |
-| `console.write()` | `public write(value: Object?): void` | `value` の文字列表現を標準出力へ改行なしで書き出す                         |
-| `console.log()`   | `public log(value?: Object?): void`  | `value` の文字列表現を標準出力へ改行付きで書き出す（引数省略時は空行出力） |
+| `console.write()` | `public write(value: Object): void`      | `value` の文字列表現を標準出力へ改行なしで書き出す                         |
+| `console.log()`   | `public log(...args: Object[]): void`    | `args` の文字列表現を標準出力へ改行付きで書き出す（引数省略時は空行出力） |
 
 ### 10.2 グローバル関数 `panic`
 
