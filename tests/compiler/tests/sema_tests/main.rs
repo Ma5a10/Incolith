@@ -13,6 +13,7 @@ mod collect_test;
 mod collections_objects_test;
 mod data_oriented_foundation_test;
 mod diagnostic_test;
+mod error_optional_resource_test;
 mod generics_closures_test;
 mod infer_test;
 mod model_test;

@@ -450,3 +450,10 @@ pub fn invalid_control_flow(file_id: FileId, span: Span, message: impl Into<Stri
         .with_code(SemaErrorCode::InvalidControlFlowContext.as_str())
         .with_primary_span(file_id, span)
 }
+
+/// Builds a compiler limit exceeded error (`E5004`), e.g. when recursion depth overflows.
+pub fn limit_exceeded(file_id: FileId, span: Span, message: impl Into<String>) -> Diagnostic {
+    Diagnostic::error(message)
+        .with_code(SemaErrorCode::LimitExceeded.as_str())
+        .with_primary_span(file_id, span)
+}

@@ -64,6 +64,7 @@ pub(crate) enum ConstEvalError {
     DivByZero,
     Overflow,
     Cycle,
+    LimitExceeded,
 }
 
 /// Executes Pass 2 over `program`, resolving types, signatures, inheritance, and value recursion.
@@ -144,6 +145,7 @@ pub(crate) fn resolve_module<'a>(
         reported_alias_cycles: HashSet::new(),
         pending_bound_checks: Vec::new(),
         check_bounds_immediately: false,
+        recursion_depth: 0,
     };
 
     resolver.run(program);
@@ -186,6 +188,7 @@ pub(crate) fn resolve_type_in_scope(
         reported_alias_cycles: HashSet::new(),
         pending_bound_checks: Vec::new(),
         check_bounds_immediately: true,
+        recursion_depth: 0,
     };
     let ty_id = resolver.resolve_type(ast_ty, scope, owner_ctx);
     check_object_safe_type(
@@ -257,6 +260,7 @@ pub(crate) fn resolve_type_args_in_scope(
         reported_alias_cycles: HashSet::new(),
         pending_bound_checks: Vec::new(),
         check_bounds_immediately: true,
+        recursion_depth: 0,
     };
     let resolved = resolver.resolve_type_args(
         target_name,
@@ -337,9 +341,34 @@ struct Resolver<'a, 'b> {
     reported_alias_cycles: HashSet<SymbolId>,
     pending_bound_checks: Vec<(String, Vec<SymbolId>, Vec<TyId>, Span)>,
     check_bounds_immediately: bool,
+    recursion_depth: usize,
 }
 
 impl<'a, 'b> Resolver<'a, 'b> {
+    /// Increments the recursion guard counter, emitting `E5004` if `max_recursion_depth` is reached.
+    #[inline]
+    fn enter_recursion(&mut self, span: Span, context: &str) -> bool {
+        if self.recursion_depth >= self.options.max_recursion_depth {
+            self.diagnostics.push(diagnostic::limit_exceeded(
+                self.file_id,
+                span,
+                format!(
+                    "Maximum recursion depth ({}) exceeded while {}",
+                    self.options.max_recursion_depth, context
+                ),
+            ));
+            return false;
+        }
+        self.recursion_depth += 1;
+        true
+    }
+
+    /// Decrements the recursion guard counter paired with a successful [`Self::enter_recursion`].
+    #[inline]
+    fn leave_recursion(&mut self) {
+        self.recursion_depth = self.recursion_depth.saturating_sub(1);
+    }
+
     /// Runs all Pass 2 resolution and validation stages sequentially over `program`.
     fn run(&mut self, program: &Program) {
         // Stage 2.1: Initialize self types on all collected nominal types and type parameters.
@@ -596,6 +625,16 @@ impl<'a, 'b> Resolver<'a, 'b> {
 
     /// Resolves and caches a `type` alias body while detecting direct or indirect alias cycles.
     fn resolve_type_alias(&mut self, alias_id: SymbolId, use_span: Span) -> TyId {
+        if !self.enter_recursion(use_span, "resolving type alias") {
+            return self.types.error();
+        }
+        let ty = self.resolve_type_alias_inner(alias_id, use_span);
+        self.leave_recursion();
+        ty
+    }
+
+    /// Inner implementation of [`Self::resolve_type_alias`] guarded by the recursion counter.
+    fn resolve_type_alias_inner(&mut self, alias_id: SymbolId, use_span: Span) -> TyId {
         if let Some(state) = self.type_alias_states.get(&alias_id).copied() {
             match state {
                 AliasState::Resolved(ty) => return ty,
@@ -971,6 +1010,22 @@ impl<'a, 'b> Resolver<'a, 'b> {
 
     /// Walks `interface` inheritance edges recursively, reporting and pruning cyclic edges.
     fn dfs_interface_cycle(
+        &mut self,
+        curr_id: SymbolId,
+        colors: &mut HashMap<SymbolId, VisitColor>,
+        path: &mut Vec<SymbolId>,
+    ) {
+        let span = self.symbols.get(curr_id).span;
+        if !self.enter_recursion(span, "checking interface inheritance hierarchy") {
+            colors.insert(curr_id, VisitColor::Visited);
+            return;
+        }
+        self.dfs_interface_cycle_inner(curr_id, colors, path);
+        self.leave_recursion();
+    }
+
+    /// Inner implementation of [`Self::dfs_interface_cycle`] guarded by the recursion counter.
+    fn dfs_interface_cycle_inner(
         &mut self,
         curr_id: SymbolId,
         colors: &mut HashMap<SymbolId, VisitColor>,
@@ -1728,6 +1783,17 @@ impl<'a, 'b> Resolver<'a, 'b> {
                 let disc_val = if let Some(expr) = value {
                     match self.eval_const_int(expr) {
                         Ok(v) => Some(v),
+                        Err(ConstEvalError::LimitExceeded) => {
+                            self.diagnostics.push(diagnostic::limit_exceeded(
+                                self.file_id,
+                                expr.span,
+                                format!(
+                                    "Maximum recursion depth ({}) exceeded while evaluating enum discriminant",
+                                    self.options.max_recursion_depth
+                                ),
+                            ));
+                            None
+                        }
                         Err(err) => {
                             let msg = match err {
                                 ConstEvalError::DivByZero => {
@@ -1742,6 +1808,7 @@ impl<'a, 'b> Resolver<'a, 'b> {
                                 ConstEvalError::NonConstant => {
                                     "Enum discriminant must be a compile-time constant integer"
                                 }
+                                ConstEvalError::LimitExceeded => unreachable!(),
                             };
                             self.diagnostics.push(diagnostic::error(
                                 SemaErrorCode::InvalidDeclaration,
@@ -2139,6 +2206,24 @@ impl<'a, 'b> Resolver<'a, 'b> {
         scope: ScopeId,
         owner_ctx: Option<OwnerTypeCtx>,
     ) -> TyId {
+        if !self.enter_recursion(ast_ty.span, "resolving type") {
+            let err = self.types.error();
+            self.module.set_resolution(ast_ty.id, Resolution::Error);
+            self.module.set_node_type(ast_ty.id, err);
+            return err;
+        }
+        let ty_id = self.resolve_type_inner(ast_ty, scope, owner_ctx);
+        self.leave_recursion();
+        ty_id
+    }
+
+    /// Inner implementation of [`Self::resolve_type`] guarded by the recursion counter.
+    fn resolve_type_inner(
+        &mut self,
+        ast_ty: &Type,
+        scope: ScopeId,
+        owner_ctx: Option<OwnerTypeCtx>,
+    ) -> TyId {
         let ty_id = match &ast_ty.kind {
             TypeKind::Predefined(pt) => {
                 let prim = PrimitiveTy::from_ast(*pt);
@@ -2238,6 +2323,17 @@ impl<'a, 'b> Resolver<'a, 'b> {
                             ));
                             None
                         }
+                        Err(ConstEvalError::LimitExceeded) => {
+                            self.diagnostics.push(diagnostic::limit_exceeded(
+                                self.file_id,
+                                expr.span,
+                                format!(
+                                    "Maximum recursion depth ({}) exceeded while evaluating fixed-length array size",
+                                    self.options.max_recursion_depth
+                                ),
+                            ));
+                            None
+                        }
                         Err(err) => {
                             let msg = match err {
                                 ConstEvalError::DivByZero => {
@@ -2252,6 +2348,7 @@ impl<'a, 'b> Resolver<'a, 'b> {
                                 ConstEvalError::NonConstant => {
                                     "Fixed-length array size must be a compile-time constant integer"
                                 }
+                                ConstEvalError::LimitExceeded => unreachable!(),
                             };
                             self.diagnostics.push(diagnostic::invalid_fixed_array_size(
                                 self.file_id,
@@ -3052,6 +3149,7 @@ impl<'a, 'b> Resolver<'a, 'b> {
             &mut self.const_eval_stack,
             expr,
             0,
+            self.options.max_recursion_depth,
         )
     }
 
@@ -3545,15 +3643,45 @@ pub(crate) fn substitute_type_with_self(
     subst: &HashMap<SymbolId, TyId>,
     self_replacement: Option<TyId>,
 ) -> TyId {
+    substitute_type_with_self_inner(
+        types,
+        ty_id,
+        subst,
+        self_replacement,
+        0,
+        crate::DEFAULT_MAX_RECURSION_DEPTH,
+    )
+}
+
+/// Depth-guarded recursive helper backing [`substitute_type_with_self`].
+fn substitute_type_with_self_inner(
+    types: &mut TypeInterner,
+    ty_id: TyId,
+    subst: &HashMap<SymbolId, TyId>,
+    self_replacement: Option<TyId>,
+    depth: usize,
+    max_depth: usize,
+) -> TyId {
     if ty_id.is_dummy() || (subst.is_empty() && self_replacement.is_none()) {
         return ty_id;
     }
+    if depth >= max_depth {
+        return types.error();
+    }
+    let next_depth = depth + 1;
     let ty = types.get(ty_id).clone();
     match ty {
         Ty::TypeParam { symbol, .. } => subst.get(&symbol).copied().unwrap_or(ty_id),
         Ty::SelfType => self_replacement.unwrap_or(ty_id),
         Ty::Pointer { is_const, elem } => {
-            let new_elem = substitute_type_with_self(types, elem, subst, self_replacement);
+            let new_elem = substitute_type_with_self_inner(
+                types,
+                elem,
+                subst,
+                self_replacement,
+                next_depth,
+                max_depth,
+            );
             if new_elem == elem {
                 ty_id
             } else {
@@ -3561,7 +3689,14 @@ pub(crate) fn substitute_type_with_self(
             }
         }
         Ty::Reference { is_const, elem } => {
-            let new_elem = substitute_type_with_self(types, elem, subst, self_replacement);
+            let new_elem = substitute_type_with_self_inner(
+                types,
+                elem,
+                subst,
+                self_replacement,
+                next_depth,
+                max_depth,
+            );
             if new_elem == elem {
                 ty_id
             } else {
@@ -3569,7 +3704,14 @@ pub(crate) fn substitute_type_with_self(
             }
         }
         Ty::FixedArray { elem, len } => {
-            let new_elem = substitute_type_with_self(types, elem, subst, self_replacement);
+            let new_elem = substitute_type_with_self_inner(
+                types,
+                elem,
+                subst,
+                self_replacement,
+                next_depth,
+                max_depth,
+            );
             if new_elem == elem {
                 ty_id
             } else {
@@ -3581,7 +3723,14 @@ pub(crate) fn substitute_type_with_self(
             let new_elems: Vec<TyId> = elems
                 .into_iter()
                 .map(|e| {
-                    let ne = substitute_type_with_self(types, e, subst, self_replacement);
+                    let ne = substitute_type_with_self_inner(
+                        types,
+                        e,
+                        subst,
+                        self_replacement,
+                        next_depth,
+                        max_depth,
+                    );
                     if ne != e {
                         changed = true;
                     }
@@ -3599,7 +3748,14 @@ pub(crate) fn substitute_type_with_self(
             let new_fields: Vec<AnonFieldTy> = fields
                 .into_iter()
                 .map(|mut f| {
-                    let nt = substitute_type_with_self(types, f.ty, subst, self_replacement);
+                    let nt = substitute_type_with_self_inner(
+                        types,
+                        f.ty,
+                        subst,
+                        self_replacement,
+                        next_depth,
+                        max_depth,
+                    );
                     if nt != f.ty {
                         changed = true;
                         f.ty = nt;
@@ -3610,7 +3766,14 @@ pub(crate) fn substitute_type_with_self(
             let new_methods: Vec<AnonMethodTy> = methods
                 .into_iter()
                 .map(|mut m| {
-                    let ns = substitute_type_with_self(types, m.sig, subst, self_replacement);
+                    let ns = substitute_type_with_self_inner(
+                        types,
+                        m.sig,
+                        subst,
+                        self_replacement,
+                        next_depth,
+                        max_depth,
+                    );
                     if ns != m.sig {
                         changed = true;
                         m.sig = ns;
@@ -3627,20 +3790,40 @@ pub(crate) fn substitute_type_with_self(
         Ty::Function(mut func) => {
             let mut changed = false;
             for p in &mut func.params {
-                let nt = substitute_type_with_self(types, p.ty, subst, self_replacement);
+                let nt = substitute_type_with_self_inner(
+                    types,
+                    p.ty,
+                    subst,
+                    self_replacement,
+                    next_depth,
+                    max_depth,
+                );
                 if nt != p.ty {
                     changed = true;
                     p.ty = nt;
                 }
             }
-            let nret = substitute_type_with_self(types, func.ret, subst, self_replacement);
+            let nret = substitute_type_with_self_inner(
+                types,
+                func.ret,
+                subst,
+                self_replacement,
+                next_depth,
+                max_depth,
+            );
             if nret != func.ret {
                 changed = true;
                 func.ret = nret;
             }
             if let Some(pred) = &mut func.type_predicate {
-                let ntarget =
-                    substitute_type_with_self(types, pred.target_ty, subst, self_replacement);
+                let ntarget = substitute_type_with_self_inner(
+                    types,
+                    pred.target_ty,
+                    subst,
+                    self_replacement,
+                    next_depth,
+                    max_depth,
+                );
                 if ntarget != pred.target_ty {
                     changed = true;
                     pred.target_ty = ntarget;
@@ -3657,7 +3840,14 @@ pub(crate) fn substitute_type_with_self(
             let new_args: Vec<TyId> = type_args
                 .into_iter()
                 .map(|a| {
-                    let na = substitute_type_with_self(types, a, subst, self_replacement);
+                    let na = substitute_type_with_self_inner(
+                        types,
+                        a,
+                        subst,
+                        self_replacement,
+                        next_depth,
+                        max_depth,
+                    );
                     if na != a {
                         changed = true;
                     }
@@ -3750,9 +3940,10 @@ pub(crate) fn eval_const_int_in_scope<'a>(
     stack: &mut Vec<SymbolId>,
     expr: &Expr,
     depth: usize,
+    max_depth: usize,
 ) -> Result<i128, ConstEvalError> {
-    if depth >= 256 {
-        return Err(ConstEvalError::Overflow);
+    if depth >= max_depth {
+        return Err(ConstEvalError::LimitExceeded);
     }
     match &expr.kind {
         ExprKind::Literal(lit) => match &lit.kind {
@@ -3768,6 +3959,7 @@ pub(crate) fn eval_const_int_in_scope<'a>(
             stack,
             inner,
             depth + 1,
+            max_depth,
         ),
         ExprKind::UnaryPrefix { op, target } => {
             let val = eval_const_int_in_scope(
@@ -3779,6 +3971,7 @@ pub(crate) fn eval_const_int_in_scope<'a>(
                 stack,
                 target,
                 depth + 1,
+                max_depth,
             )?;
             match op {
                 PrefixUnaryOp::Plus => Ok(val),
@@ -3797,6 +3990,7 @@ pub(crate) fn eval_const_int_in_scope<'a>(
                 stack,
                 left,
                 depth + 1,
+                max_depth,
             )?;
             let r = eval_const_int_in_scope(
                 symbols,
@@ -3807,6 +4001,7 @@ pub(crate) fn eval_const_int_in_scope<'a>(
                 stack,
                 right,
                 depth + 1,
+                max_depth,
             )?;
             match op {
                 BinaryOp::Add => l.checked_add(r).ok_or(ConstEvalError::Overflow),
@@ -3897,6 +4092,7 @@ pub(crate) fn eval_const_int_in_scope<'a>(
                 stack,
                 init_expr,
                 depth + 1,
+                max_depth,
             );
             stack.pop();
             cache.insert(sym_id, res);

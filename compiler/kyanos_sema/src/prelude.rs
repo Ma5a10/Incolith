@@ -1204,6 +1204,12 @@ impl PreludeSymbols {
         types.intern_named(self.map, vec![key, value])
     }
 
+    /// Constructs the normalized [`TyId`] for `Result<ok, err>`.
+    #[inline]
+    pub fn result_ty(&self, types: &mut TypeInterner, ok: TyId, err: TyId) -> TyId {
+        types.intern_named(self.result, vec![ok, err])
+    }
+
     /// Constructs the normalized [`TyId`] for `ReadonlyMap<key, value>`.
     #[inline]
     pub fn readonly_map_ty(&self, types: &mut TypeInterner, key: TyId, value: TyId) -> TyId {
@@ -1215,6 +1221,16 @@ impl PreludeSymbols {
         match types.get(ty) {
             Ty::Named { symbol, type_args } if *symbol == self.option && type_args.len() == 1 => {
                 Some(type_args[0])
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns `(T, E)` if `ty` is `Result<T, E>`.
+    pub fn as_result(&self, types: &TypeInterner, ty: TyId) -> Option<(TyId, TyId)> {
+        match types.get(ty) {
+            Ty::Named { symbol, type_args } if *symbol == self.result && type_args.len() == 2 => {
+                Some((type_args[0], type_args[1]))
             }
             _ => None,
         }

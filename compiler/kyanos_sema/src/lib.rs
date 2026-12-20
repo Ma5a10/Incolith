@@ -60,6 +60,9 @@ impl PointerWidth {
     }
 }
 
+/// Default maximum recursion depth enforced by semantic analysis passes (`E5004`).
+pub const DEFAULT_MAX_RECURSION_DEPTH: usize = 256;
+
 /// Configuration options controlling [`SemanticAnalyzer`] behavior.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SemaOptions {
@@ -67,15 +70,18 @@ pub struct SemaOptions {
     pub max_errors: Option<usize>,
     /// Target pointer width for pointer-sized primitives (`size_t`, `isize`).
     pub pointer_width: PointerWidth,
+    /// Maximum recursion depth for type, constant, and on-demand body analysis before emitting `E5004`.
+    pub max_recursion_depth: usize,
 }
 
 impl SemaOptions {
-    /// Creates [`SemaOptions`] initialized with default settings (`64-bit`, unlimited errors).
+    /// Creates [`SemaOptions`] initialized with default settings (`64-bit`, unlimited errors, depth `256`).
     #[inline]
     pub const fn new() -> Self {
         Self {
             max_errors: None,
             pointer_width: PointerWidth::Bits64,
+            max_recursion_depth: DEFAULT_MAX_RECURSION_DEPTH,
         }
     }
 
@@ -90,6 +96,13 @@ impl SemaOptions {
     #[inline]
     pub const fn with_pointer_width(mut self, pointer_width: PointerWidth) -> Self {
         self.pointer_width = pointer_width;
+        self
+    }
+
+    /// Sets the maximum recursion depth enforced across semantic analysis passes (`E5004`).
+    #[inline]
+    pub const fn with_max_recursion_depth(mut self, max_recursion_depth: usize) -> Self {
+        self.max_recursion_depth = max_recursion_depth;
         self
     }
 }

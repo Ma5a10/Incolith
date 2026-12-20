@@ -89,6 +89,10 @@ pub(crate) struct FnCheckState {
     pub in_default_arg: bool,
     pub forbidden_default_params: HashSet<String>,
     pub closure_stack: Vec<ClosureFrame>,
+    pub is_async: bool,
+    pub defer_depth: usize,
+    pub defer_loop_base: usize,
+    pub defer_label_base: usize,
 }
 
 impl FnCheckState {
@@ -105,6 +109,10 @@ impl FnCheckState {
             in_default_arg: false,
             forbidden_default_params: HashSet::new(),
             closure_stack: Vec::new(),
+            is_async: false,
+            defer_depth: 0,
+            defer_loop_base: 0,
+            defer_label_base: 0,
         }
     }
 
@@ -131,6 +139,7 @@ pub(crate) struct FnBodyEntry<'ast> {
     pub owner_ctx: Option<OwnerTypeCtx>,
     pub disallow_return_value: bool,
     pub is_getter: bool,
+    pub is_async: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -179,10 +188,12 @@ pub(crate) fn check_module<'ast>(
         ordered_field_inits: Vec::new(),
         struct_default_fields: HashMap::new(),
         top_level_var_inits: HashMap::new(),
+        top_level_using_inits: HashMap::new(),
         local_const_exprs: HashMap::new(),
         fn_states: HashMap::new(),
         init_states: HashMap::new(),
         state: FnCheckState::top_level(root_scope),
+        recursion_depth: 0,
     };
 
     checker.index_program(program, collected);
@@ -208,13 +219,39 @@ pub(crate) struct Pass3Checker<'a, 'ast> {
     pub(crate) ordered_field_inits: Vec<SymbolId>,
     pub(crate) struct_default_fields: HashMap<SymbolId, HashSet<String>>,
     pub(crate) top_level_var_inits: HashMap<SymbolId, TopLevelVarInit<'ast>>,
+    pub(crate) top_level_using_inits: HashMap<SymbolId, &'ast kyanos_ast::UsingStmt>,
     pub(crate) local_const_exprs: HashMap<SymbolId, &'ast Expr>,
     pub(crate) fn_states: HashMap<SymbolId, CheckState>,
     pub(crate) init_states: HashMap<SymbolId, CheckState>,
     pub(crate) state: FnCheckState,
+    pub(crate) recursion_depth: usize,
 }
 
 impl<'a, 'ast> Pass3Checker<'a, 'ast> {
+    /// Increments the recursion guard counter, emitting `E5004` if `max_recursion_depth` is reached.
+    #[inline]
+    pub(crate) fn enter_recursion(&mut self, span: Span, context: &str) -> bool {
+        if self.recursion_depth >= self.options.max_recursion_depth {
+            self.diagnostics.push(diagnostic::limit_exceeded(
+                self.file_id,
+                span,
+                format!(
+                    "Maximum recursion depth ({}) exceeded while {}",
+                    self.options.max_recursion_depth, context
+                ),
+            ));
+            return false;
+        }
+        self.recursion_depth += 1;
+        true
+    }
+
+    /// Decrements the recursion guard counter paired with a successful [`Self::enter_recursion`].
+    #[inline]
+    pub(crate) fn leave_recursion(&mut self) {
+        self.recursion_depth = self.recursion_depth.saturating_sub(1);
+    }
+
     /// Indexes all callables, field initializers, struct defaults, and top-level vars in `program`.
     fn index_program(&mut self, program: &'ast Program, collected: &CollectedModule) {
         for elem in &program.elements {
@@ -228,6 +265,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 SourceElement::Stmt(stmt) => match &stmt.kind {
                     StmtKind::Decl(d) => self.index_decl(d, collected),
                     StmtKind::Variable(vs) => self.index_top_level_var_stmt(vs),
+                    StmtKind::Using(us) => self.index_top_level_using(us),
                     _ => {}
                 },
                 SourceElement::Import(_) => {}
@@ -257,6 +295,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                         owner_ctx: None,
                         disallow_return_value: false,
                         is_getter: false,
+                        is_async: func.is_async,
                     });
                 }
             }
@@ -279,6 +318,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                         owner_ctx: None,
                         disallow_return_value: false,
                         is_getter: false,
+                        is_async: false,
                     });
                 }
             }
@@ -348,6 +388,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                                     owner_ctx,
                                     disallow_return_value: true,
                                     is_getter: false,
+                                    is_async: false,
                                 });
                             }
                         }
@@ -375,6 +416,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                                     owner_ctx,
                                     disallow_return_value: false,
                                     is_getter: false,
+                                    is_async: method.is_async,
                                 });
                             }
                         }
@@ -448,6 +490,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                                     owner_ctx,
                                     disallow_return_value: true,
                                     is_getter: false,
+                                    is_async: false,
                                 });
                             }
                         }
@@ -475,6 +518,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                                     owner_ctx,
                                     disallow_return_value: false,
                                     is_getter: false,
+                                    is_async: method.is_async,
                                 });
                             }
                         }
@@ -502,6 +546,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                                     owner_ctx,
                                     disallow_return_value: gs.kind == AccessorKind::Set,
                                     is_getter: gs.kind == AccessorKind::Get,
+                                    is_async: false,
                                 });
                             }
                         }
@@ -509,12 +554,20 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 }
             }
             DeclKind::Variable(vs) => self.index_top_level_var_stmt(vs),
+            DeclKind::Using(us) => self.index_top_level_using(us),
             DeclKind::Interface(_)
             | DeclKind::Enum(_)
             | DeclKind::TypeAlias(_)
-            | DeclKind::Using(_)
             | DeclKind::ExternBlock(_)
             | DeclKind::Error => {}
+        }
+    }
+
+    /// Indexes a top-level `using` binding so references from functions can infer it on demand.
+    fn index_top_level_using(&mut self, us: &'ast kyanos_ast::UsingStmt) {
+        if let Some(sym_id) = self.module.span_symbol(us.name.span) {
+            self.top_level_using_inits.insert(sym_id, us);
+            self.init_states.insert(sym_id, CheckState::Unchecked);
         }
     }
 
@@ -594,17 +647,17 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         self.state = FnCheckState::top_level(self.root_scope);
         for elem in &program.elements {
             match elem {
-                SourceElement::Decl(d) => {
-                    if let DeclKind::Variable(vs) = &d.kind {
-                        self.check_top_level_var_stmt(vs);
-                    }
-                }
+                SourceElement::Decl(d) => match &d.kind {
+                    DeclKind::Variable(vs) => self.check_top_level_var_stmt(vs),
+                    DeclKind::Using(us) => self.check_top_level_using_stmt(us),
+                    _ => {}
+                },
                 SourceElement::Export(exp) => match &exp.kind {
-                    ExportKind::Decl(d) => {
-                        if let DeclKind::Variable(vs) = &d.kind {
-                            self.check_top_level_var_stmt(vs);
-                        }
-                    }
+                    ExportKind::Decl(d) => match &d.kind {
+                        DeclKind::Variable(vs) => self.check_top_level_var_stmt(vs),
+                        DeclKind::Using(us) => self.check_top_level_using_stmt(us),
+                        _ => {}
+                    },
                     ExportKind::Default(expr) => {
                         self.synth_expr(expr);
                     }
@@ -669,6 +722,16 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
 
     /// Resolves a callable's omitted return type on demand via DFS, detecting recursion cycles.
     pub(crate) fn ensure_fn_return_resolved(&mut self, sym_id: SymbolId, call_span: Span) -> TyId {
+        if !self.enter_recursion(call_span, "resolving function return type") {
+            return self.types.error();
+        }
+        let ty = self.ensure_fn_return_resolved_inner(sym_id, call_span);
+        self.leave_recursion();
+        ty
+    }
+
+    /// Inner implementation of [`Self::ensure_fn_return_resolved`] guarded by the recursion counter.
+    fn ensure_fn_return_resolved_inner(&mut self, sym_id: SymbolId, call_span: Span) -> TyId {
         // If this is an accessor slot, resolve its getter function if needed.
         if let SymbolKind::Accessor {
             getter: Some(getter_id),
@@ -737,6 +800,16 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
 
     /// Resolves a field or top-level variable's omitted type on demand via DFS.
     pub(crate) fn ensure_var_or_field_typed(&mut self, sym_id: SymbolId, ref_span: Span) -> TyId {
+        if !self.enter_recursion(ref_span, "resolving variable or field type") {
+            return self.types.error();
+        }
+        let ty = self.ensure_var_or_field_typed_inner(sym_id, ref_span);
+        self.leave_recursion();
+        ty
+    }
+
+    /// Inner implementation of [`Self::ensure_var_or_field_typed`] guarded by the recursion counter.
+    fn ensure_var_or_field_typed_inner(&mut self, sym_id: SymbolId, ref_span: Span) -> TyId {
         if let Some(ty) = self.symbols.get(sym_id).ty {
             return ty;
         }
@@ -785,6 +858,19 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 .unwrap_or_else(|| self.types.error());
         }
 
+        if let Some(&using_stmt) = self.top_level_using_inits.get(&sym_id) {
+            let saved =
+                std::mem::replace(&mut self.state, FnCheckState::top_level(self.root_scope));
+            self.check_top_level_using_stmt(using_stmt);
+            self.finalize_current_scope();
+            self.state = saved;
+            return self
+                .symbols
+                .get(sym_id)
+                .ty
+                .unwrap_or_else(|| self.types.error());
+        }
+
         self.types.error()
     }
 
@@ -809,6 +895,10 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             in_default_arg: false,
             forbidden_default_params: HashSet::new(),
             closure_stack: Vec::new(),
+            is_async: false,
+            defer_depth: 0,
+            defer_loop_base: 0,
+            defer_label_base: 0,
         };
 
         let existing_ty = self.symbols.get(field_id).ty;
@@ -873,6 +963,10 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             in_default_arg: false,
             forbidden_default_params: HashSet::new(),
             closure_stack: Vec::new(),
+            is_async: entry.is_async,
+            defer_depth: 0,
+            defer_loop_base: 0,
+            defer_label_base: 0,
         };
 
         // Check default parameter expressions in a progressive scope exposing only preceding
@@ -1083,14 +1177,12 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
     fn check_top_level_stmt(&mut self, stmt: &'ast Stmt) {
         match &stmt.kind {
             StmtKind::Variable(vs) => self.check_top_level_var_stmt(vs),
-            StmtKind::Decl(d) => {
-                if let DeclKind::Variable(vs) = &d.kind {
-                    self.check_top_level_var_stmt(vs);
-                }
-            }
-            StmtKind::Using(_) => {
-                // Phase 5 checks `using` Disposable conformance.
-            }
+            StmtKind::Decl(d) => match &d.kind {
+                DeclKind::Variable(vs) => self.check_top_level_var_stmt(vs),
+                DeclKind::Using(us) => self.check_top_level_using_stmt(us),
+                _ => {}
+            },
+            StmtKind::Using(us) => self.check_top_level_using_stmt(us),
             _ => self.check_stmt(stmt),
         }
     }
@@ -1268,6 +1360,15 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
 
     /// Checks a single statement inside a callable or top-level block.
     pub(crate) fn check_stmt(&mut self, stmt: &'ast Stmt) {
+        if !self.enter_recursion(stmt.span, "checking statement") {
+            return;
+        }
+        self.check_stmt_inner(stmt);
+        self.leave_recursion();
+    }
+
+    /// Inner implementation of [`Self::check_stmt`] guarded by the recursion counter.
+    fn check_stmt_inner(&mut self, stmt: &'ast Stmt) {
         match &stmt.kind {
             StmtKind::Block(block) => self.check_block_stmts(block, true),
             StmtKind::Variable(vs) => self.check_local_var_stmt(vs),
@@ -1391,13 +1492,37 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             }
             StmtKind::Break(b) => {
                 if let Some(label) = &b.label {
-                    if !self.state.labels.iter().any(|l| l.name == label.as_str()) {
+                    if let Some(pos) = self
+                        .state
+                        .labels
+                        .iter()
+                        .position(|l| l.name == label.as_str())
+                    {
+                        if self.state.defer_depth > 0 && pos < self.state.defer_label_base {
+                            self.diagnostics.push(diagnostic::invalid_control_flow(
+                                self.file_id,
+                                label.span,
+                                format!(
+                                    "Cannot `break` to outer label `{}` from inside a `defer` statement",
+                                    label.as_str()
+                                ),
+                            ));
+                        }
+                    } else {
                         self.diagnostics.push(diagnostic::invalid_control_flow(
                             self.file_id,
                             label.span,
                             format!("Undefined label `{}` in `break` statement", label.as_str()),
                         ));
                     }
+                } else if self.state.defer_depth > 0
+                    && self.state.loop_depth <= self.state.defer_loop_base
+                {
+                    self.diagnostics.push(diagnostic::invalid_control_flow(
+                        self.file_id,
+                        b.span,
+                        "Cannot `break` out of a `defer` statement",
+                    ));
                 } else if self.state.loop_depth == 0 {
                     self.diagnostics.push(diagnostic::invalid_control_flow(
                         self.file_id,
@@ -1408,8 +1533,24 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             }
             StmtKind::Continue(c) => {
                 if let Some(label) = &c.label {
-                    match self.state.labels.iter().find(|l| l.name == label.as_str()) {
-                        Some(active) if active.is_loop => {}
+                    match self
+                        .state
+                        .labels
+                        .iter()
+                        .position(|l| l.name == label.as_str())
+                    {
+                        Some(pos) if self.state.labels[pos].is_loop => {
+                            if self.state.defer_depth > 0 && pos < self.state.defer_label_base {
+                                self.diagnostics.push(diagnostic::invalid_control_flow(
+                                    self.file_id,
+                                    label.span,
+                                    format!(
+                                        "Cannot `continue` to outer label `{}` from inside a `defer` statement",
+                                        label.as_str()
+                                    ),
+                                ));
+                            }
+                        }
                         Some(_) => {
                             self.diagnostics.push(diagnostic::invalid_control_flow(
                                 self.file_id,
@@ -1431,6 +1572,14 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                             ));
                         }
                     }
+                } else if self.state.defer_depth > 0
+                    && self.state.loop_depth <= self.state.defer_loop_base
+                {
+                    self.diagnostics.push(diagnostic::invalid_control_flow(
+                        self.file_id,
+                        c.span,
+                        "Cannot `continue` out of a `defer` statement",
+                    ));
                 } else if self.state.loop_depth == 0 {
                     self.diagnostics.push(diagnostic::invalid_control_flow(
                         self.file_id,
@@ -1441,18 +1590,168 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             }
             StmtKind::Return(ret) => self.check_return_stmt(ret),
             StmtKind::Unsafe(u) => self.check_block_stmts(&u.block, true),
-            StmtKind::Decl(d) => {
-                if let DeclKind::Variable(vs) = &d.kind {
-                    self.check_local_var_stmt(vs);
-                }
+            StmtKind::Decl(d) => match &d.kind {
+                DeclKind::Variable(vs) => self.check_local_var_stmt(vs),
+                DeclKind::Using(us) => self.check_local_using_stmt(us),
+                _ => {}
+            },
+            StmtKind::Using(us) => self.check_local_using_stmt(us),
+            StmtKind::Defer(defer_stmt) => {
+                let saved_depth = self.state.defer_depth;
+                let saved_loop_base = self.state.defer_loop_base;
+                let saved_label_base = self.state.defer_label_base;
+                self.state.defer_depth += 1;
+                self.state.defer_loop_base = self.state.loop_depth;
+                self.state.defer_label_base = self.state.labels.len();
+                self.check_stmt(&defer_stmt.statement);
+                self.state.defer_depth = saved_depth;
+                self.state.defer_loop_base = saved_loop_base;
+                self.state.defer_label_base = saved_label_base;
             }
             StmtKind::Expr(expr) => {
                 self.synth_expr(expr);
             }
-            StmtKind::Switch(_) | StmtKind::Using(_) | StmtKind::Defer(_) => {
-                // Phase 4-5 handles `switch`, `using`, and `defer`.
+            StmtKind::Switch(_) => {
+                // Phase 5 Stage 2 handles `switch` statements.
             }
             StmtKind::Debugger | StmtKind::Empty | StmtKind::Error => {}
+        }
+    }
+
+    /// Checks a top-level `using` declaration and validates structural `Disposable` conformance.
+    fn check_top_level_using_stmt(&mut self, us: &'ast kyanos_ast::UsingStmt) {
+        let Some(sym_id) = self.module.span_symbol(us.name.span) else {
+            self.synth_expr(&us.init);
+            return;
+        };
+        if self.init_states.get(&sym_id).copied() == Some(CheckState::Done) {
+            return;
+        }
+        self.init_states.insert(sym_id, CheckState::InProgress);
+
+        let existing_ty = self.symbols.get(sym_id).ty;
+        let var_ty = match existing_ty {
+            Some(ann_ty) => {
+                self.check_expr(&us.init, ann_ty);
+                ann_ty
+            }
+            None => {
+                let init_ty = self.synth_expr(&us.init);
+                let resolved_ty = if init_ty == self.types.void() {
+                    self.diagnostics.push(diagnostic::type_mismatch(
+                        self.file_id,
+                        us.init.span,
+                        "non-void Disposable value",
+                        "void",
+                    ));
+                    self.types.error()
+                } else {
+                    init_ty
+                };
+                self.symbols.get_mut(sym_id).ty = Some(resolved_ty);
+                self.state.infer.track_symbol(sym_id);
+                resolved_ty
+            }
+        };
+
+        self.check_using_disposable(var_ty, us.span);
+        self.init_states.insert(sym_id, CheckState::Done);
+    }
+
+    /// Checks a local `using` declaration, registers its immutable binding, and checks `Disposable`.
+    fn check_local_using_stmt(&mut self, us: &'ast kyanos_ast::UsingStmt) {
+        let ann_ty = us.ty.as_ref().map(|t| self.resolve_ast_type(t));
+        let var_ty = match ann_ty {
+            Some(ann) => {
+                self.check_expr(&us.init, ann);
+                ann
+            }
+            None => {
+                let ty = self.synth_expr(&us.init);
+                if ty == self.types.void() {
+                    self.diagnostics.push(diagnostic::type_mismatch(
+                        self.file_id,
+                        us.init.span,
+                        "non-void Disposable value",
+                        "void",
+                    ));
+                    self.types.error()
+                } else {
+                    ty
+                }
+            }
+        };
+
+        let sym = Symbol::new(
+            us.name.as_str(),
+            SymbolKind::Variable {
+                binding: BindingKind::Using,
+                is_global: false,
+            },
+            self.module.module_id,
+            self.file_id,
+            us.name.span,
+            Visibility::ModulePrivate,
+        )
+        .with_ty(var_ty);
+
+        match self.symbols.declare(self.state.current_scope, sym) {
+            Ok(sym_id) => {
+                self.module.set_span_symbol(us.name.span, sym_id);
+                self.state.infer.track_symbol(sym_id);
+            }
+            Err(err) => {
+                let prev = self.symbols.get(err.existing);
+                self.diagnostics.push(diagnostic::duplicate_definition(
+                    self.file_id,
+                    us.name.span,
+                    us.name.as_str(),
+                    prev.file_id,
+                    prev.span,
+                ));
+            }
+        }
+
+        self.check_using_disposable(var_ty, us.span);
+    }
+
+    /// Validates that `var_ty` structurally conforms to `Disposable` (`dispose(): void`).
+    fn check_using_disposable(&mut self, raw_ty: TyId, span: Span) {
+        let var_ty = self.state.infer.resolve_shallow(self.types, raw_ty);
+        if self.types.is_error(var_ty) || var_ty == self.types.never() {
+            return;
+        }
+        // Resolve an omitted return type on `dispose()` before structural interface checking.
+        if let Some(found) = subtype::lookup_instance_member(
+            self.types,
+            self.symbols,
+            self.prelude,
+            var_ty,
+            "dispose",
+        ) {
+            if matches!(
+                self.symbols.get(found.symbol).kind,
+                SymbolKind::Method { .. }
+            ) {
+                self.ensure_fn_return_resolved(found.symbol, span);
+            }
+        }
+        if let Err(reasons) = subtype::check_interface_conformance(
+            self.types,
+            self.symbols,
+            self.prelude,
+            var_ty,
+            self.prelude.disposable,
+            &[],
+        ) {
+            for msg in reasons {
+                self.diagnostics
+                    .push(diagnostic::interface_conformance_error(
+                        self.file_id,
+                        span,
+                        msg,
+                    ));
+            }
         }
     }
 
@@ -1832,6 +2131,18 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
 
     /// Checks a `return` statement against the enclosing function's return mode.
     fn check_return_stmt(&mut self, ret: &'ast kyanos_ast::ReturnStmt) {
+        if self.state.defer_depth > 0 {
+            self.diagnostics.push(diagnostic::invalid_control_flow(
+                self.file_id,
+                ret.span,
+                "Cannot use `return` inside a `defer` statement",
+            ));
+            if let Some(val) = &ret.value {
+                self.synth_expr(val);
+            }
+            return;
+        }
+
         match self.state.ret_mode.clone() {
             ReturnMode::TopLevel => {
                 self.diagnostics.push(diagnostic::invalid_control_flow(
@@ -1869,89 +2180,109 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                     ));
                 }
             }
-            ReturnMode::Infer { inferred } => {
+            ReturnMode::Infer { .. } => {
                 let val_ty = match &ret.value {
                     Some(val) => self.synth_expr(val),
                     None => self.types.void(),
                 };
-                let next_inferred = match inferred {
-                    None => Some(val_ty),
-                    Some(prev) => {
-                        let p = self.state.infer.resolve_shallow(self.types, prev);
-                        let v = self.state.infer.resolve_shallow(self.types, val_ty);
-                        if self.types.is_error(p) || self.types.is_error(v) {
-                            Some(self.types.error())
-                        } else if p == self.types.never() {
-                            Some(v)
-                        } else if v == self.types.never()
-                            || subtype::is_assignable(self.types, self.symbols, self.prelude, v, p)
-                        {
-                            Some(p)
-                        } else if subtype::is_assignable(
-                            self.types,
-                            self.symbols,
-                            self.prelude,
-                            p,
-                            v,
-                        ) {
-                            Some(v)
-                        } else if let Some(common) =
-                            subtype::common_class_base(self.types, self.symbols, self.prelude, p, v)
-                        {
-                            Some(common)
-                        } else if self.state.infer.try_assign_with_inference(
-                            self.types,
-                            self.symbols,
-                            self.prelude,
-                            self.diagnostics,
-                            self.file_id,
-                            self.options.pointer_width,
-                            p,
-                            v,
-                            ret.span,
-                        ) {
-                            Some(v)
-                        } else if self.state.infer.try_assign_with_inference(
-                            self.types,
-                            self.symbols,
-                            self.prelude,
-                            self.diagnostics,
-                            self.file_id,
-                            self.options.pointer_width,
-                            v,
-                            p,
-                            ret.span,
-                        ) {
-                            Some(p)
-                        } else if let Some(unified) = self.state.infer.unify(
-                            self.types,
-                            self.symbols,
-                            self.diagnostics,
-                            self.file_id,
-                            self.options.pointer_width,
-                            p,
-                            v,
-                            ret.span,
-                        ) {
-                            Some(unified)
-                        } else {
-                            let p_str = self.types.format_ty(p, self.symbols);
-                            let v_str = self.types.format_ty(v, self.symbols);
-                            self.diagnostics.push(diagnostic::type_mismatch(
-                                self.file_id,
-                                ret.span,
-                                &p_str,
-                                &v_str,
-                            ));
-                            Some(p)
-                        }
-                    }
-                };
-                self.state.ret_mode = ReturnMode::Infer {
-                    inferred: next_inferred,
-                };
+                self.merge_inferred_return_ty(val_ty, ret.span);
             }
         }
+    }
+
+    /// Merges `val_ty` (from `return` or `try`) into the active function's inferred return type.
+    pub(crate) fn merge_inferred_return_ty(&mut self, val_ty: TyId, span: Span) {
+        let ReturnMode::Infer { inferred } = self.state.ret_mode.clone() else {
+            return;
+        };
+        let next_inferred = match inferred {
+            None => Some(val_ty),
+            Some(prev) => Some(self.merge_type_pair(prev, val_ty, span)),
+        };
+        self.state.ret_mode = ReturnMode::Infer {
+            inferred: next_inferred,
+        };
+    }
+
+    /// Unifies or widens two compatible types `prev` and `cur` (including `Result<T, E>` pairs).
+    pub(crate) fn merge_type_pair(&mut self, prev: TyId, cur: TyId, span: Span) -> TyId {
+        let p = self.state.infer.resolve_shallow(self.types, prev);
+        let v = self.state.infer.resolve_shallow(self.types, cur);
+        if self.types.is_error(p) || self.types.is_error(v) {
+            return self.types.error();
+        }
+        if p == self.types.never() {
+            return v;
+        }
+        if v == self.types.never() {
+            return p;
+        }
+        if let (Some((p_ok, p_err)), Some((v_ok, v_err))) = (
+            self.prelude.as_result(self.types, p),
+            self.prelude.as_result(self.types, v),
+        ) {
+            let merged_ok = self.merge_type_pair(p_ok, v_ok, span);
+            let merged_err = self.merge_type_pair(p_err, v_err, span);
+            return self.prelude.result_ty(self.types, merged_ok, merged_err);
+        }
+        if subtype::is_assignable(self.types, self.symbols, self.prelude, v, p) {
+            return p;
+        }
+        if subtype::is_assignable(self.types, self.symbols, self.prelude, p, v) {
+            return v;
+        }
+        if let Some(common) =
+            subtype::common_class_base(self.types, self.symbols, self.prelude, p, v)
+        {
+            return common;
+        }
+        if self.state.infer.try_assign_with_inference(
+            self.types,
+            self.symbols,
+            self.prelude,
+            self.diagnostics,
+            self.file_id,
+            self.options.pointer_width,
+            p,
+            v,
+            span,
+        ) {
+            return v;
+        }
+        if self.state.infer.try_assign_with_inference(
+            self.types,
+            self.symbols,
+            self.prelude,
+            self.diagnostics,
+            self.file_id,
+            self.options.pointer_width,
+            v,
+            p,
+            span,
+        ) {
+            return p;
+        }
+        if let Some(unified) = self.state.infer.unify(
+            self.types,
+            self.symbols,
+            self.diagnostics,
+            self.file_id,
+            self.options.pointer_width,
+            p,
+            v,
+            span,
+        ) {
+            return unified;
+        }
+        let p_str = self.types.format_ty(p, self.symbols);
+        let v_str = self.types.format_ty(v, self.symbols);
+        self.diagnostics.push(diagnostic::type_mismatch(
+            self.file_id,
+            span,
+            &p_str,
+            &v_str,
+        ));
+        p
     }
 
     /// Validates explicit `implements` clauses and `class` inheritance overrides across `program`.
