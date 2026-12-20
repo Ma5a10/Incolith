@@ -225,7 +225,7 @@ function main(): int {
         ),
         (
             SemaErrorCode::InvalidCastOrOperator,
-            r#"function f() { let p: [int, string] = [1, "a"]; let [a, ...rest] = p; }"#,
+            r#"function f() { let p: [int, string, bool] = [1, "a", true]; let [a, ...r1, ...r2] = p; }"#,
         ),
     ] {
         let out = run_sema(bad_src);

@@ -457,3 +457,21 @@ pub fn limit_exceeded(file_id: FileId, span: Span, message: impl Into<String>) -
         .with_code(SemaErrorCode::LimitExceeded.as_str())
         .with_primary_span(file_id, span)
 }
+
+/// Builds a non-exhaustive `switch` error (`E3004`).
+pub fn non_exhaustive_switch(
+    file_id: FileId,
+    span: Span,
+    message: impl Into<String>,
+) -> Diagnostic {
+    Diagnostic::error(message)
+        .with_code(SemaErrorCode::NonExhaustiveSwitch.as_str())
+        .with_primary_span(file_id, span)
+}
+
+/// Builds an unreachable code or match arm warning (`W1002`).
+pub fn unreachable_code(file_id: FileId, span: Span, message: impl Into<String>) -> Diagnostic {
+    Diagnostic::warning(message)
+        .with_code(SemaErrorCode::UnreachableCode.as_str())
+        .with_primary_span(file_id, span)
+}

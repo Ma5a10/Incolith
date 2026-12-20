@@ -12,6 +12,7 @@ pub mod collect;
 pub mod diagnostic;
 pub mod infer;
 pub mod model;
+pub mod pattern;
 pub mod prelude;
 pub mod resolve;
 pub mod subtype;

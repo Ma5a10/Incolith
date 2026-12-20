@@ -17,6 +17,7 @@ mod error_optional_resource_test;
 mod generics_closures_test;
 mod infer_test;
 mod model_test;
+mod pattern_switch_test;
 mod prelude_test;
 mod resolve_test;
 mod sema_core_test;

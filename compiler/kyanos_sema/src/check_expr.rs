@@ -18,6 +18,7 @@ use kyanos_ast::{
 use crate::check_stmt::{ClosureFrame, OwnerTypeInfo, Pass3Checker, ReturnMode};
 use crate::diagnostic;
 use crate::model::{CaptureInfo, CaptureMode, CaptureTarget, Resolution};
+use crate::pattern::{collect_target_binding_names, BindingMode};
 use crate::resolve::{
     eval_const_int_in_scope, int_range, resolve_type_args_in_scope, substitute_type, ConstEvalError,
 };
@@ -326,6 +327,9 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 let ty = self.check_null_coalescing(expr, left, right, Some(expected));
                 self.record_node_type(expr.id, ty)
             }
+            ExprKind::Switch { target, arms } => {
+                self.check_switch_expr(expr, target, arms, Some(expected))
+            }
             ExprKind::Parenthesized(inner) => {
                 let ty = self.check_expr(inner, expected);
                 self.record_node_type(expr.id, ty)
@@ -569,10 +573,9 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 self.check_block_stmts(block, true);
                 self.types.void()
             }
-            // Phase 5 constructs: skip silently with `Ty::Error` so no false diagnostics appear.
-            ExprKind::Switch { .. } | ExprKind::PredefinedTypeMember { .. } | ExprKind::Error => {
-                self.types.error()
-            }
+            ExprKind::Switch { target, arms } => self.check_switch_expr(expr, target, arms, None),
+            // Phase 5+ constructs: skip silently with `Ty::Error` so no false diagnostics appear.
+            ExprKind::PredefinedTypeMember { .. } | ExprKind::Error => self.types.error(),
         };
 
         self.record_node_type(expr.id, ty)
@@ -2684,7 +2687,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
 
     /// Checks whether `member_sym` is accessible from the current context and emits `E1005` on violation.
     #[allow(clippy::too_many_arguments)]
-    fn check_symbol_visibility(
+    pub(crate) fn check_symbol_visibility(
         &mut self,
         member_sym: SymbolId,
         member_owner: SymbolId,
@@ -5337,10 +5340,10 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 self.state.in_default_arg = true;
                 self.state.forbidden_default_params.clear();
                 for p in &method.params.params[param_names.len()..] {
-                    if let BindingTarget::Ident(id) = &p.target {
-                        self.state
-                            .forbidden_default_params
-                            .insert(id.as_str().to_string());
+                    let mut names = Vec::new();
+                    collect_target_binding_names(&p.target, &mut names);
+                    for pname in names {
+                        self.state.forbidden_default_params.insert(pname);
                     }
                 }
                 self.check_expr(default_expr, param_ty);
@@ -5378,6 +5381,9 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 }
             } else {
                 param_names.push(String::new());
+                self.state.current_scope = fn_scope;
+                self.bind_destructuring_target(&param.target, param_ty, BindingMode::param(false));
+                self.state.current_scope = saved_scope;
             }
 
             fn_params.push(FnParamTy {
@@ -6176,10 +6182,10 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 self.state.in_default_arg = true;
                 self.state.forbidden_default_params.clear();
                 for p in &arrow.params.params[param_names.len()..] {
-                    if let BindingTarget::Ident(id) = &p.target {
-                        self.state
-                            .forbidden_default_params
-                            .insert(id.as_str().to_string());
+                    let mut names = Vec::new();
+                    collect_target_binding_names(&p.target, &mut names);
+                    for pname in names {
+                        self.state.forbidden_default_params.insert(pname);
                     }
                 }
                 self.check_expr(default_expr, param_ty);
@@ -6220,6 +6226,9 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 }
             } else {
                 param_names.push(String::new());
+                self.state.current_scope = arrow_scope;
+                self.bind_destructuring_target(&param.target, param_ty, BindingMode::param(false));
+                self.state.current_scope = saved_scope;
             }
 
             fn_params.push(FnParamTy {
