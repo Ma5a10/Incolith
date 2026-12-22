@@ -18,6 +18,10 @@ use kyanos_diag::{DiagnosticBag, FileId};
 
 use crate::collect::CollectedModule;
 use crate::diagnostic;
+use crate::flow::{
+    collect_mutated_ident_names_in_expr, collect_mutated_ident_names_in_stmt, is_const_true_expr,
+    FlowEnv, FlowTarget,
+};
 use crate::infer::InferContext;
 use crate::model::{CaptureInfo, ModuleSema, SemanticModel};
 use crate::pattern::{collect_target_binding_names, collect_target_binding_spans, BindingMode};
@@ -93,6 +97,11 @@ pub(crate) struct FnCheckState {
     pub defer_depth: usize,
     pub defer_loop_base: usize,
     pub defer_label_base: usize,
+    pub flow: FlowEnv,
+    pub flow_targets: Vec<FlowTarget>,
+    pub pending_loop_label: Option<String>,
+    pub call_type_predicates: HashMap<NodeId, (usize, TyId)>,
+    pub suppress_flow_narrowing: bool,
 }
 
 impl FnCheckState {
@@ -113,6 +122,11 @@ impl FnCheckState {
             defer_depth: 0,
             defer_loop_base: 0,
             defer_label_base: 0,
+            flow: FlowEnv::new(),
+            flow_targets: Vec::new(),
+            pending_loop_label: None,
+            call_type_predicates: HashMap::new(),
+            suppress_flow_narrowing: false,
         }
     }
 
@@ -871,6 +885,11 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             defer_depth: 0,
             defer_loop_base: 0,
             defer_label_base: 0,
+            flow: FlowEnv::new(),
+            flow_targets: Vec::new(),
+            pending_loop_label: None,
+            call_type_predicates: HashMap::new(),
+            suppress_flow_narrowing: false,
         };
 
         let existing_ty = self.symbols.get(field_id).ty;
@@ -939,6 +958,11 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             defer_depth: 0,
             defer_loop_base: 0,
             defer_label_base: 0,
+            flow: FlowEnv::new(),
+            flow_targets: Vec::new(),
+            pending_loop_label: None,
+            call_type_predicates: HashMap::new(),
+            suppress_flow_narrowing: false,
         };
 
         // Bind destructured parameter targets (tuple/object) onto Pass-1 pre-collected symbols.
@@ -1266,11 +1290,21 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         let existing_ty = self.symbols.get(sym_id).ty;
         match (existing_ty, &vd.init) {
             (Some(ann_ty), Some(init)) => {
-                self.check_expr(init, ann_ty);
+                let ty = self.check_expr(init, ann_ty);
+                if ty == self.types.never() {
+                    self.state.flow.reachable = false;
+                }
             }
-            (Some(_), None) => {}
+            (Some(_), None) => {
+                if modifier == VarModifier::Let {
+                    self.state.flow.register_uninitialized(sym_id);
+                }
+            }
             (None, Some(init)) => {
                 let init_ty = self.synth_expr(init);
+                if init_ty == self.types.never() {
+                    self.state.flow.reachable = false;
+                }
                 let var_ty = if init_ty == self.types.void() {
                     self.diagnostics.push(diagnostic::type_mismatch(
                         self.file_id,
@@ -1289,6 +1323,9 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 let tv = self.state.infer.fresh_type_var(self.types, ident.span);
                 self.symbols.get_mut(sym_id).ty = Some(tv);
                 self.state.infer.track_symbol(sym_id);
+                if modifier == VarModifier::Let {
+                    self.state.flow.register_uninitialized(sym_id);
+                }
             }
         }
 
@@ -1325,26 +1362,75 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             StmtKind::Block(block) => self.check_block_stmts(block, true),
             StmtKind::Variable(vs) => self.check_local_var_stmt(vs),
             StmtKind::If(if_stmt) => {
-                let bool_ty = self.types.bool();
-                self.check_expr(&if_stmt.condition, bool_ty);
+                let (true_env, false_env) = self.eval_condition(&if_stmt.condition);
+                self.state.flow = true_env;
                 self.check_stmt(&if_stmt.then_branch);
-                if let Some(else_branch) = &if_stmt.else_branch {
+                let then_exit = self.state.flow.clone();
+
+                let else_exit = if let Some(else_branch) = &if_stmt.else_branch {
+                    self.state.flow = false_env;
                     self.check_stmt(else_branch);
-                }
+                    self.state.flow.clone()
+                } else {
+                    false_env
+                };
+                self.state.flow = FlowEnv::join(&then_exit, &else_exit);
             }
             StmtKind::While(w) => {
-                let bool_ty = self.types.bool();
-                self.check_expr(&w.condition, bool_ty);
+                let label = self.state.pending_loop_label.take();
+                let mut mutated = HashSet::new();
+                collect_mutated_ident_names_in_expr(&w.condition, &mut mutated);
+                collect_mutated_ident_names_in_stmt(&w.body, &mut mutated);
+                self.state
+                    .flow
+                    .invalidate_narrowing_for_names(self.symbols, &mutated);
+
+                self.state.flow_targets.push(FlowTarget::new(label, true));
+                let (true_env, false_env) = self.eval_condition(&w.condition);
+                self.state.flow = true_env;
                 self.state.loop_depth += 1;
                 self.check_stmt(&w.body);
                 self.state.loop_depth -= 1;
+                let target = self
+                    .state
+                    .flow_targets
+                    .pop()
+                    .expect("flow target must match push");
+                self.state.flow = if is_const_true_expr(&w.condition) {
+                    FlowEnv::join_many(target.break_envs.iter())
+                } else {
+                    FlowEnv::join_many(std::iter::once(&false_env).chain(target.break_envs.iter()))
+                };
             }
             StmtKind::DoWhile(dw) => {
+                let label = self.state.pending_loop_label.take();
+                let mut mutated = HashSet::new();
+                collect_mutated_ident_names_in_stmt(&dw.body, &mut mutated);
+                collect_mutated_ident_names_in_expr(&dw.condition, &mut mutated);
+                self.state
+                    .flow
+                    .invalidate_narrowing_for_names(self.symbols, &mutated);
+
+                self.state.flow_targets.push(FlowTarget::new(label, true));
                 self.state.loop_depth += 1;
                 self.check_stmt(&dw.body);
                 self.state.loop_depth -= 1;
-                let bool_ty = self.types.bool();
-                self.check_expr(&dw.condition, bool_ty);
+                let body_exit = self.state.flow.clone();
+                let target = self
+                    .state
+                    .flow_targets
+                    .pop()
+                    .expect("flow target must match push");
+                let cond_entry = FlowEnv::join_many(
+                    std::iter::once(&body_exit).chain(target.continue_envs.iter()),
+                );
+                self.state.flow = cond_entry;
+                let (_true_env, false_env) = self.eval_condition(&dw.condition);
+                self.state.flow = if is_const_true_expr(&dw.condition) {
+                    FlowEnv::join_many(target.break_envs.iter())
+                } else {
+                    FlowEnv::join_many(std::iter::once(&false_env).chain(target.break_envs.iter()))
+                };
             }
             StmtKind::For(for_stmt) => match for_stmt.as_ref() {
                 ForStmt::Standard {
@@ -1353,6 +1439,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                     update,
                     body,
                 } => {
+                    let label = self.state.pending_loop_label.take();
                     let saved_scope = self.state.current_scope;
                     let loop_scope = self
                         .symbols
@@ -1379,20 +1466,57 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                         }
                     }
 
-                    if let Some(test_expr) = test {
-                        let bool_ty = self.types.bool();
-                        self.check_expr(test_expr, bool_ty);
+                    let mut mutated = HashSet::new();
+                    if let Some(t) = test {
+                        collect_mutated_ident_names_in_expr(t, &mut mutated);
                     }
+                    if let Some(upd) = update {
+                        for e in upd {
+                            collect_mutated_ident_names_in_expr(e, &mut mutated);
+                        }
+                    }
+                    collect_mutated_ident_names_in_stmt(body, &mut mutated);
+                    self.state
+                        .flow
+                        .invalidate_narrowing_for_names(self.symbols, &mutated);
+
+                    self.state.flow_targets.push(FlowTarget::new(label, true));
+                    let (body_entry, false_env, is_infinite) = if let Some(test_expr) = test {
+                        let (t_env, f_env) = self.eval_condition(test_expr);
+                        (t_env, f_env, is_const_true_expr(test_expr))
+                    } else {
+                        let cur = self.state.flow.clone();
+                        let mut never_env = cur.clone();
+                        never_env.reachable = false;
+                        (cur, never_env, true)
+                    };
+
+                    self.state.flow = body_entry;
+                    self.state.loop_depth += 1;
+                    self.check_stmt(body);
+                    self.state.loop_depth -= 1;
+                    let body_exit = self.state.flow.clone();
+                    let target = self
+                        .state
+                        .flow_targets
+                        .pop()
+                        .expect("flow target must match push");
 
                     if let Some(updates) = update {
+                        self.state.flow = FlowEnv::join_many(
+                            std::iter::once(&body_exit).chain(target.continue_envs.iter()),
+                        );
                         for e in updates {
                             self.synth_expr(e);
                         }
                     }
-
-                    self.state.loop_depth += 1;
-                    self.check_stmt(body);
-                    self.state.loop_depth -= 1;
+                    self.state.flow = if is_infinite {
+                        FlowEnv::join_many(target.break_envs.iter())
+                    } else {
+                        FlowEnv::join_many(
+                            std::iter::once(&false_env).chain(target.break_envs.iter()),
+                        )
+                    };
                     self.state.current_scope = saved_scope;
                 }
                 ForStmt::Iteration {
@@ -1402,7 +1526,15 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                     iterable,
                     body,
                 } => {
+                    let label = self.state.pending_loop_label.take();
                     let elem_ty = self.check_for_iteration_iterable(*kind, iterable);
+                    let mut mutated = HashSet::new();
+                    collect_mutated_ident_names_in_stmt(body, &mut mutated);
+                    self.state
+                        .flow
+                        .invalidate_narrowing_for_names(self.symbols, &mutated);
+                    let pre_loop_env = self.state.flow.clone();
+
                     let saved_scope = self.state.current_scope;
                     let loop_scope = self
                         .symbols
@@ -1411,9 +1543,18 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
 
                     self.bind_destructuring_target(target, elem_ty, BindingMode::local(*modifier));
 
+                    self.state.flow_targets.push(FlowTarget::new(label, true));
                     self.state.loop_depth += 1;
                     self.check_stmt(body);
                     self.state.loop_depth -= 1;
+                    let ft = self
+                        .state
+                        .flow_targets
+                        .pop()
+                        .expect("flow target must match push");
+                    self.state.flow = FlowEnv::join_many(
+                        std::iter::once(&pre_loop_env).chain(ft.break_envs.iter()),
+                    );
                     self.state.current_scope = saved_scope;
                 }
             },
@@ -1435,15 +1576,32 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 }
                 let is_loop = is_loop_stmt(&ls.statement);
                 self.state.labels.push(ActiveLabel {
-                    name: label_name,
+                    name: label_name.clone(),
                     is_loop,
                     span: ls.label.span,
                 });
-                self.check_stmt(&ls.statement);
+                if is_loop {
+                    let prev_pending = self.state.pending_loop_label.replace(label_name);
+                    self.check_stmt(&ls.statement);
+                    self.state.pending_loop_label = prev_pending;
+                } else {
+                    self.state
+                        .flow_targets
+                        .push(FlowTarget::new(Some(label_name), false));
+                    self.check_stmt(&ls.statement);
+                    let exit = self.state.flow.clone();
+                    let ft = self
+                        .state
+                        .flow_targets
+                        .pop()
+                        .expect("flow target must match push");
+                    self.state.flow =
+                        FlowEnv::join_many(std::iter::once(&exit).chain(ft.break_envs.iter()));
+                }
                 self.state.labels.pop();
             }
             StmtKind::Break(b) => {
-                if let Some(label) = &b.label {
+                let target_idx = if let Some(label) = &b.label {
                     if let Some(pos) = self
                         .state
                         .labels
@@ -1467,24 +1625,38 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                             format!("Undefined label `{}` in `break` statement", label.as_str()),
                         ));
                     }
-                } else if self.state.defer_depth > 0
-                    && self.state.loop_depth <= self.state.defer_loop_base
-                {
-                    self.diagnostics.push(diagnostic::invalid_control_flow(
-                        self.file_id,
-                        b.span,
-                        "Cannot `break` out of a `defer` statement",
-                    ));
-                } else if self.state.loop_depth == 0 {
-                    self.diagnostics.push(diagnostic::invalid_control_flow(
-                        self.file_id,
-                        b.span,
-                        "`break` statement can only be used inside a loop or labeled statement",
-                    ));
+                    self.state
+                        .flow_targets
+                        .iter()
+                        .rposition(|t| t.label.as_deref() == Some(label.as_str()))
+                } else {
+                    if self.state.defer_depth > 0
+                        && self.state.loop_depth <= self.state.defer_loop_base
+                    {
+                        self.diagnostics.push(diagnostic::invalid_control_flow(
+                            self.file_id,
+                            b.span,
+                            "Cannot `break` out of a `defer` statement",
+                        ));
+                    } else if self.state.loop_depth == 0 {
+                        self.diagnostics.push(diagnostic::invalid_control_flow(
+                            self.file_id,
+                            b.span,
+                            "`break` statement can only be used inside a loop or labeled statement",
+                        ));
+                    }
+                    self.state.flow_targets.iter().rposition(|t| t.is_loop)
+                };
+                if self.state.flow.reachable {
+                    if let Some(idx) = target_idx {
+                        let snap = self.state.flow.clone();
+                        self.state.flow_targets[idx].break_envs.push(snap);
+                    }
                 }
+                self.state.flow.reachable = false;
             }
             StmtKind::Continue(c) => {
-                if let Some(label) = &c.label {
+                let target_idx = if let Some(label) = &c.label {
                     match self
                         .state
                         .labels
@@ -1524,23 +1696,40 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                             ));
                         }
                     }
-                } else if self.state.defer_depth > 0
-                    && self.state.loop_depth <= self.state.defer_loop_base
-                {
-                    self.diagnostics.push(diagnostic::invalid_control_flow(
-                        self.file_id,
-                        c.span,
-                        "Cannot `continue` out of a `defer` statement",
-                    ));
-                } else if self.state.loop_depth == 0 {
-                    self.diagnostics.push(diagnostic::invalid_control_flow(
-                        self.file_id,
-                        c.span,
-                        "`continue` statement can only be used inside a loop",
-                    ));
+                    self.state
+                        .flow_targets
+                        .iter()
+                        .rposition(|t| t.is_loop && t.label.as_deref() == Some(label.as_str()))
+                } else {
+                    if self.state.defer_depth > 0
+                        && self.state.loop_depth <= self.state.defer_loop_base
+                    {
+                        self.diagnostics.push(diagnostic::invalid_control_flow(
+                            self.file_id,
+                            c.span,
+                            "Cannot `continue` out of a `defer` statement",
+                        ));
+                    } else if self.state.loop_depth == 0 {
+                        self.diagnostics.push(diagnostic::invalid_control_flow(
+                            self.file_id,
+                            c.span,
+                            "`continue` statement can only be used inside a loop",
+                        ));
+                    }
+                    self.state.flow_targets.iter().rposition(|t| t.is_loop)
+                };
+                if self.state.flow.reachable {
+                    if let Some(idx) = target_idx {
+                        let snap = self.state.flow.clone();
+                        self.state.flow_targets[idx].continue_envs.push(snap);
+                    }
                 }
+                self.state.flow.reachable = false;
             }
-            StmtKind::Return(ret) => self.check_return_stmt(ret),
+            StmtKind::Return(ret) => {
+                self.check_return_stmt(ret);
+                self.state.flow.reachable = false;
+            }
             StmtKind::Unsafe(u) => self.check_block_stmts(&u.block, true),
             StmtKind::Decl(d) => match &d.kind {
                 DeclKind::Variable(vs) => self.check_local_var_stmt(vs),
@@ -1552,19 +1741,24 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 let saved_depth = self.state.defer_depth;
                 let saved_loop_base = self.state.defer_loop_base;
                 let saved_label_base = self.state.defer_label_base;
+                let saved_flow = self.state.flow.clone();
                 self.state.defer_depth += 1;
                 self.state.defer_loop_base = self.state.loop_depth;
                 self.state.defer_label_base = self.state.labels.len();
                 self.check_stmt(&defer_stmt.statement);
+                self.state.flow = saved_flow;
                 self.state.defer_depth = saved_depth;
                 self.state.defer_loop_base = saved_loop_base;
                 self.state.defer_label_base = saved_label_base;
             }
             StmtKind::Expr(expr) => {
-                self.synth_expr(expr);
+                let ty = self.synth_expr(expr);
+                if ty == self.types.never() {
+                    self.state.flow.reachable = false;
+                }
             }
             StmtKind::Switch(sw) => {
-                self.check_switch_stmt(sw);
+                self.check_switch_stmt(stmt.id, sw);
             }
             StmtKind::Debugger | StmtKind::Empty | StmtKind::Error => {}
         }
@@ -1600,6 +1794,9 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 } else {
                     init_ty
                 };
+                if resolved_ty == self.types.never() {
+                    self.state.flow.reachable = false;
+                }
                 self.symbols.get_mut(sym_id).ty = Some(resolved_ty);
                 self.state.infer.track_symbol(sym_id);
                 resolved_ty
@@ -1615,11 +1812,17 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         let ann_ty = us.ty.as_ref().map(|t| self.resolve_ast_type(t));
         let var_ty = match ann_ty {
             Some(ann) => {
-                self.check_expr(&us.init, ann);
+                let ty = self.check_expr(&us.init, ann);
+                if ty == self.types.never() {
+                    self.state.flow.reachable = false;
+                }
                 ann
             }
             None => {
                 let ty = self.synth_expr(&us.init);
+                if ty == self.types.never() {
+                    self.state.flow.reachable = false;
+                }
                 if ty == self.types.void() {
                     self.diagnostics.push(diagnostic::type_mismatch(
                         self.file_id,
@@ -1734,12 +1937,18 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 let ann_ty = vd.ty.as_ref().map(|t| self.resolve_ast_type(t));
                 let var_ty = match (ann_ty, &vd.init) {
                     (Some(ann), Some(init)) => {
-                        self.check_expr(init, ann);
+                        let ty = self.check_expr(init, ann);
+                        if ty == self.types.never() {
+                            self.state.flow.reachable = false;
+                        }
                         ann
                     }
                     (Some(ann), None) => ann,
                     (None, Some(init)) => {
                         let ty = self.synth_expr(init);
+                        if ty == self.types.never() {
+                            self.state.flow.reachable = false;
+                        }
                         if ty == self.types.void() {
                             self.diagnostics.push(diagnostic::type_mismatch(
                                 self.file_id,
@@ -1772,6 +1981,9 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                     Ok(sym_id) => {
                         self.module.set_span_symbol(ident.span, sym_id);
                         self.state.infer.track_symbol(sym_id);
+                        if modifier == VarModifier::Let && vd.init.is_none() {
+                            self.state.flow.register_uninitialized(sym_id);
+                        }
                         if modifier == VarModifier::Const {
                             if let Some(init) = &vd.init {
                                 self.local_const_exprs.insert(sym_id, init);

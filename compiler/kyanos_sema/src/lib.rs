@@ -10,6 +10,7 @@ pub mod check_expr;
 pub mod check_stmt;
 pub mod collect;
 pub mod diagnostic;
+pub mod flow;
 pub mod infer;
 pub mod model;
 pub mod pattern;
@@ -205,7 +206,14 @@ impl SemanticAnalyzer {
             &resolved,
             self.options,
         );
-        // Phase 4+: Run Pass 4 (flow & safety checks).
+        flow::check_module(
+            &mut self.model,
+            &mut self.diagnostics,
+            entry_module,
+            file_id,
+            program,
+            &collected,
+        );
         self.diagnostics.sort_by_location();
         self.diagnostics.dedup();
 

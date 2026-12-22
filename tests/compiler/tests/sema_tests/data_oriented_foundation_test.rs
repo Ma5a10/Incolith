@@ -136,10 +136,10 @@ fn test_readonly_and_span_upcasts_and_invariance() {
         function testOk(arr: int[], map: Map<string, int>) {
             acceptRoArr(arr)
             acceptRoMap(map)
-            let sp: Span<int> = arr.asSpan()
-            acceptRoSpan(sp)
             let ro1 = arr as readonly int[]
             let ro2 = map as ReadonlyMap<string, int>
+            let sp: Span<int> = arr.asSpan()
+            acceptRoSpan(sp)
             let ro3 = sp as ReadonlySpan<int>
         }
         "#,

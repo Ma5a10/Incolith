@@ -55,6 +55,7 @@ pub enum SemaErrorCode {
     MissingReturn,
     InvalidControlFlowContext,
     ReferenceEscape,
+    BorrowConflict,
 
     // E4xxx: C-FFI & unsafe
     UnsafeRequired,
@@ -109,6 +110,7 @@ impl SemaErrorCode {
             Self::MissingReturn => "E3005",
             Self::InvalidControlFlowContext => "E3006",
             Self::ReferenceEscape => "E3007",
+            Self::BorrowConflict => "E3008",
 
             Self::UnsafeRequired => "E4001",
             Self::NotFfiSafe => "E4002",
@@ -473,5 +475,47 @@ pub fn non_exhaustive_switch(
 pub fn unreachable_code(file_id: FileId, span: Span, message: impl Into<String>) -> Diagnostic {
     Diagnostic::warning(message)
         .with_code(SemaErrorCode::UnreachableCode.as_str())
+        .with_primary_span(file_id, span)
+}
+
+/// Builds a use-before-assignment error (`E3001`).
+pub fn use_before_assignment(file_id: FileId, span: Span, name: &str) -> Diagnostic {
+    Diagnostic::error(format!(
+        "Variable `{}` is used before being definitely assigned",
+        name
+    ))
+    .with_code(SemaErrorCode::UseBeforeAssignment.as_str())
+    .with_primary_label(file_id, span, "used before definite assignment")
+}
+
+/// Builds a mutating-method-on-immutable-receiver error (`E3003`).
+pub fn mutating_method_on_const(
+    file_id: FileId,
+    span: Span,
+    message: impl Into<String>,
+) -> Diagnostic {
+    Diagnostic::error(message)
+        .with_code(SemaErrorCode::MutatingMethodOnConst.as_str())
+        .with_primary_span(file_id, span)
+}
+
+/// Builds a missing-return error (`E3005`) for a non-`void` or `never` callable.
+pub fn missing_return(file_id: FileId, span: Span, message: impl Into<String>) -> Diagnostic {
+    Diagnostic::error(message)
+        .with_code(SemaErrorCode::MissingReturn.as_str())
+        .with_primary_span(file_id, span)
+}
+
+/// Builds a second-class borrow escape error (`E3007`).
+pub fn reference_escape(file_id: FileId, span: Span, message: impl Into<String>) -> Diagnostic {
+    Diagnostic::error(message)
+        .with_code(SemaErrorCode::ReferenceEscape.as_str())
+        .with_primary_span(file_id, span)
+}
+
+/// Builds a local borrow exclusivity / aliasing conflict error (`E3008`).
+pub fn borrow_conflict(file_id: FileId, span: Span, message: impl Into<String>) -> Diagnostic {
+    Diagnostic::error(message)
+        .with_code(SemaErrorCode::BorrowConflict.as_str())
         .with_primary_span(file_id, span)
 }

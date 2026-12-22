@@ -143,7 +143,10 @@ function never_cond(): int {
             unsafe {
                 jit.run_module_init()?;
                 assert_eq!(jit.call_3::<bool, i32, i32, i32>("pick", true, 11, 22)?, 11);
-                assert_eq!(jit.call_3::<bool, i32, i32, i32>("pick", false, 11, 22)?, 22);
+                assert_eq!(
+                    jit.call_3::<bool, i32, i32, i32>("pick", false, 11, 22)?,
+                    22
+                );
 
                 assert_eq!(
                     jit.call_3::<i32, i32, i32, i32>("nested_and_logical", 5, 2, 1)?,
@@ -321,35 +324,53 @@ function test_or_assign(init: bool, rhs: bool): int {
 
                 // `false &&= probe(true)` short-circuits: `x == false`, `ret == false`, `rhs_calls == 0`.
                 jit.call_0::<()>("reset_counts")?;
-                assert_eq!(jit.call_2::<bool, bool, i32>("test_and_assign", false, true)?, 0);
+                assert_eq!(
+                    jit.call_2::<bool, bool, i32>("test_and_assign", false, true)?,
+                    0
+                );
                 assert_eq!(jit.call_0::<i32>("get_rhs_calls")?, 0);
                 assert_eq!(jit.call_0::<i32>("get_addr_evals")?, 1);
 
                 // `true &&= probe(false)` evaluates RHS and stores `false`.
                 jit.call_0::<()>("reset_counts")?;
-                assert_eq!(jit.call_2::<bool, bool, i32>("test_and_assign", true, false)?, 0);
+                assert_eq!(
+                    jit.call_2::<bool, bool, i32>("test_and_assign", true, false)?,
+                    0
+                );
                 assert_eq!(jit.call_0::<i32>("get_rhs_calls")?, 1);
                 assert_eq!(jit.call_0::<i32>("get_addr_evals")?, 1);
 
                 // `true &&= probe(true)` evaluates RHS and stores `true`.
                 jit.call_0::<()>("reset_counts")?;
-                assert_eq!(jit.call_2::<bool, bool, i32>("test_and_assign", true, true)?, 3);
+                assert_eq!(
+                    jit.call_2::<bool, bool, i32>("test_and_assign", true, true)?,
+                    3
+                );
                 assert_eq!(jit.call_0::<i32>("get_rhs_calls")?, 1);
 
                 // `true ||= probe(false)` short-circuits: `x == true`, `ret == true`, `rhs_calls == 0`.
                 jit.call_0::<()>("reset_counts")?;
-                assert_eq!(jit.call_2::<bool, bool, i32>("test_or_assign", true, false)?, 3);
+                assert_eq!(
+                    jit.call_2::<bool, bool, i32>("test_or_assign", true, false)?,
+                    3
+                );
                 assert_eq!(jit.call_0::<i32>("get_rhs_calls")?, 0);
                 assert_eq!(jit.call_0::<i32>("get_addr_evals")?, 1);
 
                 // `false ||= probe(true)` evaluates RHS and stores `true`.
                 jit.call_0::<()>("reset_counts")?;
-                assert_eq!(jit.call_2::<bool, bool, i32>("test_or_assign", false, true)?, 3);
+                assert_eq!(
+                    jit.call_2::<bool, bool, i32>("test_or_assign", false, true)?,
+                    3
+                );
                 assert_eq!(jit.call_0::<i32>("get_rhs_calls")?, 1);
 
                 // `false ||= probe(false)` evaluates RHS and stores `false`.
                 jit.call_0::<()>("reset_counts")?;
-                assert_eq!(jit.call_2::<bool, bool, i32>("test_or_assign", false, false)?, 0);
+                assert_eq!(
+                    jit.call_2::<bool, bool, i32>("test_or_assign", false, false)?,
+                    0
+                );
                 assert_eq!(jit.call_0::<i32>("get_rhs_calls")?, 1);
             }
             Ok(())
@@ -427,7 +448,10 @@ function find_first_multiple(start: int, factor: int): int {
                 assert!(jit.call_1::<i32, bool>("is_prime", 29)?);
                 assert!(!jit.call_1::<i32, bool>("is_prime", 49)?);
 
-                assert_eq!(jit.call_2::<i32, i32, i32>("find_first_multiple", 15, 7)?, 21);
+                assert_eq!(
+                    jit.call_2::<i32, i32, i32>("find_first_multiple", 15, 7)?,
+                    21
+                );
             }
             Ok(())
         })
@@ -660,11 +684,26 @@ function labeled_non_loop_block_and_if(x: int): int {
                 // Odd numbers < 7: 1 + 3 + 5 = 9.
                 assert_eq!(jit.call_0::<i32>("stacked_loop_labels")?, 9);
 
-                assert_eq!(jit.call_1::<i32, i32>("labeled_non_loop_block_and_if", -5)?, 10);
-                assert_eq!(jit.call_1::<i32, i32>("labeled_non_loop_block_and_if", 5)?, 15);
-                assert_eq!(jit.call_1::<i32, i32>("labeled_non_loop_block_and_if", 150)?, 1160);
-                assert_eq!(jit.call_1::<i32, i32>("labeled_non_loop_block_and_if", 200)?, 1260);
-                assert_eq!(jit.call_1::<i32, i32>("labeled_non_loop_block_and_if", 999)?, -999);
+                assert_eq!(
+                    jit.call_1::<i32, i32>("labeled_non_loop_block_and_if", -5)?,
+                    10
+                );
+                assert_eq!(
+                    jit.call_1::<i32, i32>("labeled_non_loop_block_and_if", 5)?,
+                    15
+                );
+                assert_eq!(
+                    jit.call_1::<i32, i32>("labeled_non_loop_block_and_if", 150)?,
+                    1160
+                );
+                assert_eq!(
+                    jit.call_1::<i32, i32>("labeled_non_loop_block_and_if", 200)?,
+                    1260
+                );
+                assert_eq!(
+                    jit.call_1::<i32, i32>("labeled_non_loop_block_and_if", 999)?,
+                    -999
+                );
             }
             Ok(())
         })
@@ -715,8 +754,8 @@ function f(): void {
 }
 "#;
     let (_sources, fid, program, sema_out) = analyze_source(for_of_src);
-    let err = compile_to_ir(&program, &sema_out.model)
-        .expect_err("for..of should emit E6001 in Phase 3");
+    let err =
+        compile_to_ir(&program, &sema_out.model).expect_err("for..of should emit E6001 in Phase 3");
     assert_eq!(err.code, CodegenErrorCode::UnsupportedFeature);
     assert_eq!(err.file_id, Some(fid));
     assert!(err.span.is_some_and(|s| !s.is_dummy()));
@@ -728,8 +767,20 @@ function bad(c: bool): int {
     }
 }
 "#;
-    let (_s2, _fid2, prog2, sema2) = analyze_source(missing_ret_src);
-    let err2 = compile_to_ir(&prog2, &sema2.model)
+    let mut sources2 = kyanos_diag::SourceMap::new();
+    let fid2 = sources2.add_file("missing_ret.ky", missing_ret_src);
+    let parsed2 = kyanos_parse::parse(missing_ret_src);
+    assert!(!parsed2.has_errors());
+    let sema2 = kyanos_sema::analyze(&parsed2.program, fid2);
+    assert!(
+        sema2
+            .diagnostics()
+            .iter()
+            .any(|d| d.code.as_deref() == Some("E3005")),
+        "expected E3005 from sema, got {:?}",
+        sema2.diagnostics()
+    );
+    let err2 = compile_to_ir(&parsed2.program, &sema2.model)
         .expect_err("non-void function without return on else path should emit E6003");
     assert_eq!(err2.code, CodegenErrorCode::IrGenerationFailed);
 }

@@ -92,10 +92,9 @@ function main() {
     let fixed5: int[5] = [...fixed2, ...pair, 50];
     let roLit: readonly int[] = [...fixed2, ...dynArr.asReadonlySpan(), 60];
     let boxed: Object[] = [1, "hello", true];
+    acceptReadonly(dynArr);
     let sp = dynArr.asSpan();
     let roSp: ReadonlySpan<int> = sp;
-    acceptReadonly(dynArr);
-    acceptRoSpan(sp);
     acceptRoSpan(roSp);
     let _len = empty.length + fixed5.length + roLit.length + roFromDyn.length + boxed.length;
 }
@@ -601,14 +600,14 @@ function main(): int {
     let arr: int[] = [1, 2, 3];
     let roArr: readonly int[] = arr;
     let fixed: int[2] = [4, 5];
-    let sp: Span<int> = arr.asSpan();
-    let roSp: ReadonlySpan<int> = arr.asReadonlySpan();
     let total = 0;
 
     for (let x of arr) { total += x; }
     for (const x of roArr) { total += x; }
     for (let x of fixed) { total += x; }
+    let sp: Span<int> = arr.asSpan();
     for (let x of sp) { total += x; }
+    let roSp: ReadonlySpan<int> = arr.asReadonlySpan();
     for (const x of roSp) { total += x; }
 
     let chCount = 0;

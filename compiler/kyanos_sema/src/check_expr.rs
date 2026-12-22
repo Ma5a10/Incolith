@@ -341,10 +341,14 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 then_expr,
                 else_expr,
             } => {
-                let bool_ty = self.types.bool();
-                self.check_expr(condition, bool_ty);
+                let (true_env, false_env) = self.eval_condition(condition);
+                self.state.flow = true_env;
                 let t1 = self.check_expr(then_expr, expected);
+                let then_exit = self.state.flow.clone();
+                self.state.flow = false_env;
                 let t2 = self.check_expr(else_expr, expected);
+                let else_exit = self.state.flow.clone();
+                self.state.flow = crate::flow::FlowEnv::join(&then_exit, &else_exit);
                 let ty = if self.types.is_error(t1) || self.types.is_error(t2) {
                     self.types.error()
                 } else {
@@ -511,7 +515,9 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 ty: ast_ty,
             } => {
                 self.synth_expr(inner);
-                let _target_ty = self.resolve_ast_type(ast_ty);
+                let target_ty = self.resolve_ast_type(ast_ty);
+                self.module
+                    .set_resolution(expr.id, Resolution::Type(target_ty));
                 self.types.bool()
             }
             ExprKind::Sizeof(target) => {
@@ -671,6 +677,15 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                         .set_resolution(node_id, Resolution::Symbol(sym_id));
                 }
                 self.record_local_capture(sym_id, span);
+                if self.state.flow.is_unassigned(sym_id) {
+                    self.diagnostics
+                        .push(diagnostic::use_before_assignment(self.file_id, span, name));
+                }
+                if !self.state.suppress_flow_narrowing {
+                    if let Some(narrowed) = self.state.flow.narrowed_type(sym_id) {
+                        return self.state.infer.resolve_shallow(self.types, narrowed);
+                    }
+                }
                 let ty = self.ensure_var_or_field_typed(sym_id, span);
                 self.state.infer.resolve_shallow(self.types, ty)
             }
@@ -1158,7 +1173,14 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         target: &'ast Expr,
         expected: Option<TyId>,
     ) -> TyId {
+        let is_direct_ident = matches!(unwrap_parens(target).kind, ExprKind::Ident(_));
+        let prev_suppress = self.state.suppress_flow_narrowing;
+        if is_direct_ident {
+            self.state.suppress_flow_narrowing = true;
+        }
         let target_ty = self.synth_expr(target);
+        self.state.suppress_flow_narrowing = prev_suppress;
+
         let mut_res = self.check_addressable_lvalue(target);
         let is_mutable = match mut_res {
             Ok(m) => m,
@@ -1173,7 +1195,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             }
         };
 
-        if let Some(exp_ty) = expected {
+        let result_is_mut = if let Some(exp_ty) = expected {
             match self.types.get(exp_ty).clone() {
                 Ty::Pointer { is_const, elem } => {
                     if !is_const && !is_mutable {
@@ -1184,6 +1206,11 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                         ));
                     }
                     let _ = self.unify_resolved_pair(target.span, elem, target_ty);
+                    if !is_const && is_direct_ident {
+                        if let Some(sym_id) = self.narrowable_ident_symbol(target) {
+                            self.state.flow.reset_narrowing(sym_id);
+                        }
+                    }
                     return self.record_node_type(expr.id, exp_ty);
                 }
                 Ty::Reference { is_const, elem } => {
@@ -1195,9 +1222,22 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                         ));
                     }
                     let _ = self.unify_resolved_pair(target.span, elem, target_ty);
+                    if !is_const && is_direct_ident {
+                        if let Some(sym_id) = self.narrowable_ident_symbol(target) {
+                            self.state.flow.reset_narrowing(sym_id);
+                        }
+                    }
                     return self.record_node_type(expr.id, exp_ty);
                 }
-                _ => {}
+                _ => is_mutable,
+            }
+        } else {
+            is_mutable
+        };
+
+        if result_is_mut && is_direct_ident {
+            if let Some(sym_id) = self.narrowable_ident_symbol(target) {
+                self.state.flow.reset_narrowing(sym_id);
             }
         }
 
@@ -1323,26 +1363,177 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 self.types.bool()
             }
             BinaryOp::LogicalAnd | BinaryOp::LogicalOr => {
-                let bool_ty = self.types.bool();
-                self.check_expr(left, bool_ty);
-                self.check_expr(right, bool_ty);
-                bool_ty
+                let (true_env, false_env) = self.eval_condition(expr);
+                self.state.flow = crate::flow::FlowEnv::join(&true_env, &false_env);
+                self.types.bool()
             }
             BinaryOp::NullCoalescing => self.check_null_coalescing(expr, left, right, None),
         }
     }
 
+    /// Evaluates a boolean condition expression and derives narrowed `(true_env, false_env)` flow states.
+    pub(crate) fn eval_condition(
+        &mut self,
+        cond: &'ast Expr,
+    ) -> (crate::flow::FlowEnv, crate::flow::FlowEnv) {
+        match &cond.kind {
+            ExprKind::Parenthesized(inner) => {
+                let (t, f) = self.eval_condition(inner);
+                self.record_node_type(cond.id, self.types.bool());
+                (t, f)
+            }
+            ExprKind::UnaryPrefix {
+                op: PrefixUnaryOp::Not,
+                target,
+            } => {
+                let (t, f) = self.eval_condition(target);
+                self.record_node_type(cond.id, self.types.bool());
+                (f, t)
+            }
+            ExprKind::Binary {
+                op: BinaryOp::LogicalAnd,
+                left,
+                right,
+            } => {
+                let (l_true, l_false) = self.eval_condition(left);
+                self.state.flow = l_true;
+                let (r_true, r_false) = self.eval_condition(right);
+                let false_env = crate::flow::FlowEnv::join(&l_false, &r_false);
+                self.state.flow = crate::flow::FlowEnv::join(&r_true, &false_env);
+                self.record_node_type(cond.id, self.types.bool());
+                (r_true, false_env)
+            }
+            ExprKind::Binary {
+                op: BinaryOp::LogicalOr,
+                left,
+                right,
+            } => {
+                let (l_true, l_false) = self.eval_condition(left);
+                self.state.flow = l_false;
+                let (r_true, r_false) = self.eval_condition(right);
+                let true_env = crate::flow::FlowEnv::join(&l_true, &r_true);
+                self.state.flow = crate::flow::FlowEnv::join(&true_env, &r_false);
+                self.record_node_type(cond.id, self.types.bool());
+                (true_env, r_false)
+            }
+            _ => {
+                let bool_ty = self.types.bool();
+                self.check_expr(cond, bool_ty);
+                let base = self.state.flow.clone();
+                let mut true_env = base.clone();
+                let mut false_env = base;
+
+                match &cond.kind {
+                    ExprKind::Binary {
+                        op: op @ (BinaryOp::Eq | BinaryOp::Ne),
+                        left,
+                        right,
+                    } => {
+                        let candidate = if is_null_literal(right)
+                            || self.is_unshadowed_none_expr(right)
+                        {
+                            Some(left.as_ref())
+                        } else if is_null_literal(left) || self.is_unshadowed_none_expr(left) {
+                            Some(right.as_ref())
+                        } else {
+                            None
+                        };
+                        if let Some(target_expr) = candidate {
+                            if let Some(sym_id) = self.narrowable_ident_symbol(target_expr) {
+                                if let Some(decl_ty) = self.symbols.get(sym_id).ty {
+                                    let resolved_decl =
+                                        self.state.infer.resolve_shallow(self.types, decl_ty);
+                                    if let Some(inner_ty) =
+                                        self.prelude.as_option(self.types, resolved_decl)
+                                    {
+                                        if *op == BinaryOp::Ne {
+                                            true_env.narrow(sym_id, inner_ty);
+                                        } else {
+                                            false_env.narrow(sym_id, inner_ty);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ExprKind::TypeTest { expr: inner, .. } => {
+                        if let Some(Resolution::Type(target_ty)) = self.module.resolution(cond.id) {
+                            if !self.types.is_error(target_ty) {
+                                if let Some(sym_id) = self.narrowable_ident_symbol(inner) {
+                                    true_env.narrow(sym_id, target_ty);
+                                }
+                            }
+                        }
+                    }
+                    ExprKind::Call { args, .. } => {
+                        if let Some(&(param_idx, target_ty)) =
+                            self.state.call_type_predicates.get(&cond.id)
+                        {
+                            if !self.types.is_error(target_ty) {
+                                if let Some(arg) = args.get(param_idx) {
+                                    if let Some(sym_id) = self.narrowable_ident_symbol(&arg.expr) {
+                                        true_env.narrow(sym_id, target_ty);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+
+                (true_env, false_env)
+            }
+        }
+    }
+
+    /// Returns the local variable or parameter [`SymbolId`] if `expr` is eligible for flow narrowing.
+    fn narrowable_ident_symbol(&self, expr: &'ast Expr) -> Option<SymbolId> {
+        let inner = unwrap_parens(expr);
+        if !matches!(inner.kind, ExprKind::Ident(_)) {
+            return None;
+        }
+        let Some(Resolution::Symbol(sym_id)) = self.module.resolution(inner.id) else {
+            return None;
+        };
+        match self.symbols.get(sym_id).kind {
+            SymbolKind::Variable {
+                binding:
+                    BindingKind::Let
+                    | BindingKind::Const
+                    | BindingKind::Using
+                    | BindingKind::Param
+                    | BindingKind::RestParam,
+                is_global: false,
+            } => Some(sym_id),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if `expr` is an unshadowed `None` or `Option.None` reference.
+    fn is_unshadowed_none_expr(&self, expr: &'ast Expr) -> bool {
+        if !is_bare_none_expr(expr) {
+            return false;
+        }
+        match unwrap_parens(expr).kind {
+            ExprKind::Ident(_) => self
+                .symbols
+                .lookup(self.state.current_scope, "None")
+                .is_some_and(|sym| matches!(self.symbols.get(sym).kind, SymbolKind::EnumVariant { .. })),
+            _ => true,
+        }
+    }
+
     /// Checks equality (`==` / `!=`) operands including `null` and class hierarchy pairs.
     fn check_equality_binary(&mut self, span: Span, left: &'ast Expr, right: &'ast Expr) {
-        let is_left_null = is_null_literal(left);
-        let is_right_null = is_null_literal(right);
+        let is_left_null = is_null_literal(left) || self.is_unshadowed_none_expr(left);
+        let is_right_null = is_null_literal(right) || self.is_unshadowed_none_expr(right);
 
         if is_left_null && is_right_null {
             self.diagnostics
                 .push(diagnostic::cannot_infer_without_context(
                     self.file_id,
                     span,
-                    "Cannot compare `null` with `null` without type context",
+                    "Cannot compare `null` or `None` without type context",
                 ));
             return;
         }
@@ -1600,6 +1791,51 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             self.check_expr(value, lhs_ty);
         }
 
+        // Update definite-assignment and narrowing state on direct variable assignment.
+        let target_inner = unwrap_parens(target);
+        if matches!(target_inner.kind, ExprKind::Ident(_)) {
+            if let Some(Resolution::Symbol(sym_id)) = self.module.resolution(target_inner.id) {
+                if op == AssignOp::Assign {
+                    self.state.flow.mark_assigned(sym_id);
+                    if let Some(narrowed_ty) = self.state.flow.narrowed_type(sym_id) {
+                        let rhs_ty = self
+                            .module
+                            .node_type(value.id)
+                            .map(|t| self.state.infer.resolve_shallow(self.types, t));
+                        let keep_narrow = rhs_ty.is_some_and(|rt| {
+                            !is_null_literal(value)
+                                && !self.is_unshadowed_none_expr(value)
+                                && subtype::is_assignable(
+                                    self.types,
+                                    self.symbols,
+                                    self.prelude,
+                                    rt,
+                                    narrowed_ty,
+                                )
+                        });
+                        if !keep_narrow {
+                            self.state.flow.reset_narrowing(sym_id);
+                        }
+                    }
+                } else if self.state.flow.narrowed_type(sym_id).is_some() {
+                    if let Some(decl_ty) = self.symbols.get(sym_id).ty {
+                        let resolved_lhs = self.state.infer.resolve_shallow(self.types, lhs_ty);
+                        self.state.infer.check_assignable(
+                            self.types,
+                            self.symbols,
+                            self.prelude,
+                            self.diagnostics,
+                            self.file_id,
+                            self.options.pointer_width,
+                            resolved_lhs,
+                            decl_ty,
+                            expr.span,
+                        );
+                    }
+                }
+            }
+        }
+
         self.state.infer.resolve_shallow(self.types, lhs_ty)
     }
 
@@ -1607,6 +1843,31 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
     fn synth_lvalue_write_type(&mut self, target: &'ast Expr) -> TyId {
         let inner = unwrap_parens(target);
         let ty = match &inner.kind {
+            ExprKind::Ident(ident) => {
+                if let Some(err_ty) = self.check_forbidden_default_param_ident(ident) {
+                    self.module.set_resolution(inner.id, Resolution::Error);
+                    self.record_node_type(inner.id, err_ty)
+                } else if let Some(sym_id) = self
+                    .symbols
+                    .lookup(self.state.current_scope, ident.as_str())
+                {
+                    self.module.set_span_symbol(ident.span, sym_id);
+                    self.module
+                        .set_resolution(inner.id, Resolution::Symbol(sym_id));
+                    self.record_local_capture(sym_id, ident.span);
+                    let decl_ty = self.ensure_var_or_field_typed(sym_id, ident.span);
+                    let resolved = self.state.infer.resolve_shallow(self.types, decl_ty);
+                    self.record_node_type(inner.id, resolved)
+                } else {
+                    self.diagnostics.push(diagnostic::undefined_symbol(
+                        self.file_id,
+                        ident.span,
+                        ident.as_str(),
+                    ));
+                    self.module.set_resolution(inner.id, Resolution::Error);
+                    self.record_node_type(inner.id, self.types.error())
+                }
+            }
             ExprKind::Member {
                 target: recv,
                 property,
@@ -2028,10 +2289,14 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         then_expr: &'ast Expr,
         else_expr: &'ast Expr,
     ) -> TyId {
-        let bool_ty = self.types.bool();
-        self.check_expr(condition, bool_ty);
+        let (true_env, false_env) = self.eval_condition(condition);
+        self.state.flow = true_env;
         let t_raw = self.synth_expr(then_expr);
+        let then_exit = self.state.flow.clone();
+        self.state.flow = false_env;
         let e_raw = self.synth_expr(else_expr);
+        let else_exit = self.state.flow.clone();
+        self.state.flow = crate::flow::FlowEnv::join(&then_exit, &else_exit);
         let t = self.state.infer.resolve_shallow(self.types, t_raw);
         let e = self.state.infer.resolve_shallow(self.types, e_raw);
         if self.types.is_error(t) || self.types.is_error(e) {
@@ -3120,6 +3385,12 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         }
 
         self.check_call_args_two_phase(expr.span, &fn_ty, args, None, expected);
+        if let Some(pred) = &fn_ty.type_predicate {
+            let resolved_target = self.state.infer.resolve_deep(self.types, pred.target_ty);
+            self.state
+                .call_type_predicates
+                .insert(expr.id, (pred.param_index, resolved_target));
+        }
         self.state.infer.resolve_deep(self.types, fn_ty.ret)
     }
 
@@ -5277,6 +5548,10 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         let saved_defer_depth = self.state.defer_depth;
         let saved_defer_loop_base = self.state.defer_loop_base;
         let saved_defer_label_base = self.state.defer_label_base;
+        let saved_flow = std::mem::take(&mut self.state.flow);
+        let saved_flow_targets = std::mem::take(&mut self.state.flow_targets);
+        let saved_pending_label = self.state.pending_loop_label.take();
+        let saved_call_preds = std::mem::take(&mut self.state.call_type_predicates);
 
         let fn_scope = self
             .symbols
@@ -5495,6 +5770,10 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         self.state.defer_depth = saved_defer_depth;
         self.state.defer_loop_base = saved_defer_loop_base;
         self.state.defer_label_base = saved_defer_label_base;
+        self.state.flow = saved_flow;
+        self.state.flow_targets = saved_flow_targets;
+        self.state.pending_loop_label = saved_pending_label;
+        self.state.call_type_predicates = saved_call_preds;
 
         FunctionTy {
             type_param_count: 0,
@@ -6094,6 +6373,11 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         let saved_defer_depth = self.state.defer_depth;
         let saved_defer_loop_base = self.state.defer_loop_base;
         let saved_defer_label_base = self.state.defer_label_base;
+        let closure_flow = self.state.flow.for_closure(self.symbols);
+        let saved_flow = std::mem::replace(&mut self.state.flow, closure_flow);
+        let saved_flow_targets = std::mem::take(&mut self.state.flow_targets);
+        let saved_pending_label = self.state.pending_loop_label.take();
+        let saved_call_preds = std::mem::take(&mut self.state.call_type_predicates);
 
         let arrow_scope = self
             .symbols
@@ -6405,6 +6689,18 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             .closure_stack
             .pop()
             .expect("closure frame must match push");
+        for cap in &frame.captures {
+            if let CaptureTarget::Local(sym_id) = cap.target {
+                if saved_flow.is_unassigned(sym_id) {
+                    let name = self.symbols.get(sym_id).name.clone();
+                    self.diagnostics.push(diagnostic::use_before_assignment(
+                        self.file_id,
+                        cap.span,
+                        &name,
+                    ));
+                }
+            }
+        }
         self.module.set_closure_captures(expr.id, frame.captures);
 
         self.state.current_scope = saved_scope;
@@ -6417,6 +6713,10 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         self.state.defer_depth = saved_defer_depth;
         self.state.defer_loop_base = saved_defer_loop_base;
         self.state.defer_label_base = saved_defer_label_base;
+        self.state.flow = saved_flow;
+        self.state.flow_targets = saved_flow_targets;
+        self.state.pending_loop_label = saved_pending_label;
+        self.state.call_type_predicates = saved_call_preds;
 
         self.types.intern_function(FunctionTy {
             type_param_count: 0,

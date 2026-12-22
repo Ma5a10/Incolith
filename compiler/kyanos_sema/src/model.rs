@@ -77,6 +77,7 @@ pub struct ModuleSema {
     param_prop_fields: HashMap<Span, SymbolId>,
     generic_instantiations: HashMap<NodeId, Vec<TyId>>,
     closure_captures: HashMap<NodeId, Vec<CaptureInfo>>,
+    exhaustive_switches: HashSet<NodeId>,
 }
 
 impl ModuleSema {
@@ -98,6 +99,7 @@ impl ModuleSema {
             param_prop_fields: HashMap::new(),
             generic_instantiations: HashMap::new(),
             closure_captures: HashMap::new(),
+            exhaustive_switches: HashSet::new(),
         }
     }
 
@@ -222,6 +224,25 @@ impl ModuleSema {
             return None;
         }
         self.closure_captures.get(&id).map(Vec::as_slice)
+    }
+
+    /// Records whether a `switch` statement AST node `id` is exhaustive according to Pass 3.
+    #[inline]
+    pub fn set_switch_exhaustive(&mut self, id: NodeId, exhaustive: bool) {
+        if id.is_dummy() {
+            return;
+        }
+        if exhaustive {
+            self.exhaustive_switches.insert(id);
+        } else {
+            self.exhaustive_switches.remove(&id);
+        }
+    }
+
+    /// Returns `true` if `switch` statement AST node `id` was proven exhaustive in Pass 3.
+    #[inline]
+    pub fn is_switch_exhaustive(&self, id: NodeId) -> bool {
+        !id.is_dummy() && self.exhaustive_switches.contains(&id)
     }
 }
 

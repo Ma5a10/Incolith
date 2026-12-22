@@ -10,9 +10,9 @@
 use std::collections::{HashMap, HashSet};
 
 use kyanos_ast::{
-    BindingTarget, Expr, Ident, LiteralKind, LiteralSign, ObjectMatchProp, ObjectPatternProp,
-    Pattern, PatternKind, Span, StructFieldPattern, SwitchCase, SwitchExprArm, SwitchStmt,
-    TuplePatternElement, TypeName, VarModifier,
+    BindingTarget, Expr, Ident, LiteralKind, LiteralSign, NodeId, ObjectMatchProp,
+    ObjectPatternProp, Pattern, PatternKind, Span, StructFieldPattern, SwitchCase, SwitchExprArm,
+    SwitchStmt, TuplePatternElement, TypeName, VarModifier,
 };
 
 use crate::check_stmt::Pass3Checker;
@@ -1069,7 +1069,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
     // =========================================================================
 
     /// Checks a pattern-matching `switch` statement, including guards, reachability (`W1002`), and exhaustiveness (`E3004`).
-    pub(crate) fn check_switch_stmt(&mut self, sw: &'ast SwitchStmt) {
+    pub(crate) fn check_switch_stmt(&mut self, stmt_id: NodeId, sw: &'ast SwitchStmt) {
         let raw_target = self.synth_expr(&sw.target);
         let scrutinee_ty = self.state.infer.resolve_shallow(self.types, raw_target);
         if scrutinee_ty == self.types.void() {
@@ -1080,6 +1080,8 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             ));
         }
 
+        let entry_flow = self.state.flow.clone();
+        let mut arm_exits: Vec<crate::flow::FlowEnv> = Vec::with_capacity(sw.cases.len());
         let mut covered_matrix: Vec<Vec<MatPat>> = Vec::new();
         let saved_scope = self.state.current_scope;
 
@@ -1088,6 +1090,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 .symbols
                 .create_scope(ScopeKind::SwitchArm, Some(saved_scope));
             self.state.current_scope = arm_scope;
+            self.state.flow = entry_flow.clone();
 
             match case {
                 SwitchCase::Case {
@@ -1115,8 +1118,8 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                         ));
                     }
                     if let Some(guard_expr) = guard {
-                        let bool_ty = self.types.bool();
-                        self.check_expr(guard_expr, bool_ty);
+                        let (guard_true, _guard_false) = self.eval_condition(guard_expr);
+                        self.state.flow = guard_true;
                     } else {
                         // Guarded arms never contribute to exhaustiveness or cover later arms.
                         covered_matrix.push(vec![mat_pat]);
@@ -1149,7 +1152,27 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 }
             }
 
+            arm_exits.push(self.state.flow.clone());
             self.state.current_scope = saved_scope;
+        }
+
+        let is_exhaustive = !self.types.is_error(scrutinee_ty)
+            && !is_useful(
+                self.types,
+                self.symbols,
+                &covered_matrix,
+                &[scrutinee_ty],
+                &[MatPat::Wild],
+                0,
+            );
+        self.module.set_switch_exhaustive(stmt_id, is_exhaustive);
+
+        if is_exhaustive {
+            self.state.flow = crate::flow::FlowEnv::join_many(arm_exits.iter());
+        } else {
+            self.state.flow = crate::flow::FlowEnv::join_many(
+                std::iter::once(&entry_flow).chain(arm_exits.iter()),
+            );
         }
 
         if !self.types.is_error(scrutinee_ty)
@@ -1177,6 +1200,8 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             ));
         }
 
+        let entry_flow = self.state.flow.clone();
+        let mut arm_exits: Vec<crate::flow::FlowEnv> = Vec::with_capacity(arms.len());
         let mut covered_matrix: Vec<Vec<MatPat>> = Vec::new();
         let saved_scope = self.state.current_scope;
         let mut unified_ty: Option<TyId> = None;
@@ -1187,6 +1212,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 .symbols
                 .create_scope(ScopeKind::SwitchArm, Some(saved_scope));
             self.state.current_scope = arm_scope;
+            self.state.flow = entry_flow.clone();
 
             let arm_ty = match arm {
                 SwitchExprArm::Case {
@@ -1214,8 +1240,8 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                         ));
                     }
                     if let Some(guard_expr) = guard {
-                        let bool_ty = self.types.bool();
-                        self.check_expr(guard_expr, bool_ty);
+                        let (guard_true, _guard_false) = self.eval_condition(guard_expr);
+                        self.state.flow = guard_true;
                     } else {
                         covered_matrix.push(vec![mat_pat]);
                     }
@@ -1251,6 +1277,11 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 }
             };
 
+            if arm_ty == self.types.never() {
+                self.state.flow.reachable = false;
+            }
+            arm_exits.push(self.state.flow.clone());
+
             if self.types.is_error(arm_ty) {
                 had_arm_error = true;
             } else if expected.is_none() {
@@ -1268,6 +1299,13 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         } else {
             self.check_exhaustiveness(&covered_matrix, scrutinee_ty, expr.span, "expression")
         };
+        if is_exhaustive {
+            self.state.flow = crate::flow::FlowEnv::join_many(arm_exits.iter());
+        } else {
+            self.state.flow = crate::flow::FlowEnv::join_many(
+                std::iter::once(&entry_flow).chain(arm_exits.iter()),
+            );
+        }
 
         let result_ty = if had_arm_error {
             self.types.error()

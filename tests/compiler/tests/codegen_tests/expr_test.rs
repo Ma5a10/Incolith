@@ -515,9 +515,14 @@ function bump(x: &int): int {
 
 function test_misc(): int {
     let uninit_local: int;
-    let uninit_flt: double;
-    let uninit_bool: bool;
-    let uninit_ptr: rawptr;
+    if (true) {
+        uninit_local = 0;
+    } else {
+        uninit_local = 0;
+    }
+    let init_flt: double = 0.0;
+    let init_bool: bool = false;
+    let init_ptr: rawptr = null;
 
     let x = 5;
     {
@@ -526,7 +531,7 @@ function test_misc(): int {
     }
     let _ = bump(&x);
     let seq = (x += 1, x * 2);
-    let extra = (uninit_flt as int) + (uninit_bool as int) + ((uninit_ptr == null) as int) + uninit_global;
+    let extra = (init_flt as int) + (init_bool as int) + ((init_ptr == null) as int) + uninit_global;
     return x + uninit_local + seq + extra;
 }
 "#;
