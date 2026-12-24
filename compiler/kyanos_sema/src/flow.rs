@@ -11,6 +11,7 @@
 //! - Strict second-class borrow escape checking (`E3007`)
 //! - Same-call aliasing and NLL-style local borrow exclusivity (`E3008`)
 //! - Non-`void`/`never` `return` exhaustiveness (`E3005`) and unreachable code warnings (`W1002`)
+//! - Concurrency safety: `Channel<T>` / `spawn` static `Sendable` and capture checks (`E3009`)
 
 use std::collections::{HashMap, HashSet};
 
@@ -545,12 +546,21 @@ pub(crate) fn check_module(
         mutating_anon_methods: HashMap::new(),
         anon_var_origin: HashMap::new(),
         reported_escape_spans: HashSet::new(),
+        reported_sendable_spans: HashSet::new(),
     };
 
     checker.run_mutating_methods_pass(program);
     checker.run_borrow_escape_pass(program);
     checker.run_exclusivity_pass(program);
     checker.run_return_and_reachability_pass(program);
+    checker.run_concurrency_safety_pass(program);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StructThisImmutable {
+    Mutable,
+    Closure,
+    AsyncMethod,
 }
 
 /// Stateful Pass 4 post-analysis driver inspecting the resolved `SemanticModel` and AST.
@@ -566,6 +576,8 @@ struct Pass4Checker<'a> {
     anon_var_origin: HashMap<SymbolId, NodeId>,
     /// Tracks spans where `E3007` was already emitted to avoid duplicate noise.
     reported_escape_spans: HashSet<Span>,
+    /// Tracks spans where `E3009` was already emitted to avoid duplicate noise.
+    reported_sendable_spans: HashSet<Span>,
 }
 
 impl<'a> Pass4Checker<'a> {
@@ -639,7 +651,7 @@ impl<'a> Pass4Checker<'a> {
 
         // Phase 4: Reject mutating method calls on immutable or temporary receivers (`E3003`).
         for elem in &program.elements {
-            self.check_mutating_calls_in_element(elem, false);
+            self.check_mutating_calls_in_element(elem, StructThisImmutable::Mutable);
         }
     }
 
@@ -664,7 +676,7 @@ impl<'a> Pass4Checker<'a> {
         if let DeclKind::Struct(st) = &decl.kind {
             for member in &st.members {
                 if let StructMember::Method(method) = member {
-                    if !method.is_static {
+                    if !method.is_static && !method.is_async {
                         if let Some(&m_sym) = self.collected.member_symbols.get(&method.span) {
                             out.push((m_sym, &method.body));
                         }
@@ -1093,7 +1105,9 @@ impl<'a> Pass4Checker<'a> {
                     let mut methods: Vec<(&str, &Block)> = Vec::new();
                     for m in members {
                         if let ObjectMember::Method(om) = m {
-                            methods.push((om.name.as_str(), &om.body));
+                            if !om.is_async {
+                                methods.push((om.name.as_str(), &om.body));
+                            }
                         }
                     }
                     if !methods.is_empty() {
@@ -1180,34 +1194,34 @@ impl<'a> Pass4Checker<'a> {
     }
 
     /// Checks all method calls in `elem` for `E3003` violations on immutable or temporary receivers.
-    fn check_mutating_calls_in_element(&mut self, elem: &SourceElement, in_struct_closure: bool) {
+    fn check_mutating_calls_in_element(
+        &mut self,
+        elem: &SourceElement,
+        this_imm: StructThisImmutable,
+    ) {
         match elem {
-            SourceElement::Decl(d) => self.check_mutating_calls_in_decl(d, in_struct_closure),
+            SourceElement::Decl(d) => self.check_mutating_calls_in_decl(d, this_imm),
             SourceElement::Export(exp) => match &exp.kind {
-                ExportKind::Decl(d) => self.check_mutating_calls_in_decl(d, in_struct_closure),
-                ExportKind::Default(e) => {
-                    self.check_mutating_calls_in_expr(e, in_struct_closure, false)
-                }
+                ExportKind::Decl(d) => self.check_mutating_calls_in_decl(d, this_imm),
+                ExportKind::Default(e) => self.check_mutating_calls_in_expr(e, this_imm, false),
                 ExportKind::Named { .. } => {}
             },
-            SourceElement::Stmt(stmt) => {
-                self.check_mutating_calls_in_stmt(stmt, in_struct_closure, false)
-            }
+            SourceElement::Stmt(stmt) => self.check_mutating_calls_in_stmt(stmt, this_imm, false),
             SourceElement::Import(_) => {}
         }
     }
 
     /// Checks mutating calls inside a declaration.
-    fn check_mutating_calls_in_decl(&mut self, decl: &Decl, in_struct_closure: bool) {
+    fn check_mutating_calls_in_decl(&mut self, decl: &Decl, this_imm: StructThisImmutable) {
         match &decl.kind {
             DeclKind::Function(f) => {
                 if let Some(body) = &f.body {
-                    self.check_mutating_calls_in_block(body, false);
+                    self.check_mutating_calls_in_block(body, StructThisImmutable::Mutable, false);
                 }
             }
             DeclKind::SingleExtern(se) => {
                 if let Some(body) = &se.body {
-                    self.check_mutating_calls_in_block(body, false);
+                    self.check_mutating_calls_in_block(body, StructThisImmutable::Mutable, false);
                 }
             }
             DeclKind::Struct(st) => {
@@ -1215,14 +1229,31 @@ impl<'a> Pass4Checker<'a> {
                     match m {
                         StructMember::Field(f) => {
                             if let Some(init) = &f.init {
-                                self.check_mutating_calls_in_expr(init, false, false);
+                                self.check_mutating_calls_in_expr(
+                                    init,
+                                    StructThisImmutable::Mutable,
+                                    false,
+                                );
                             }
                         }
                         StructMember::Constructor(c) => {
-                            self.check_mutating_calls_in_block(&c.body, false);
+                            self.check_mutating_calls_in_block(
+                                &c.body,
+                                StructThisImmutable::Mutable,
+                                false,
+                            );
                         }
                         StructMember::Method(mt) => {
-                            self.check_mutating_calls_in_block(&mt.body, !mt.is_static);
+                            let m_imm = if !mt.is_static && mt.is_async {
+                                StructThisImmutable::AsyncMethod
+                            } else {
+                                StructThisImmutable::Mutable
+                            };
+                            self.check_mutating_calls_in_block(
+                                &mt.body,
+                                m_imm,
+                                !mt.is_static && !mt.is_async,
+                            );
                         }
                     }
                 }
@@ -1232,39 +1263,52 @@ impl<'a> Pass4Checker<'a> {
                     match m {
                         ClassMember::Field(f) => {
                             if let Some(init) = &f.init {
-                                self.check_mutating_calls_in_expr(init, false, false);
+                                self.check_mutating_calls_in_expr(
+                                    init,
+                                    StructThisImmutable::Mutable,
+                                    false,
+                                );
                             }
                         }
-                        ClassMember::Constructor(c) => {
-                            self.check_mutating_calls_in_block(&c.body, false)
-                        }
-                        ClassMember::Method(mt) => {
-                            self.check_mutating_calls_in_block(&mt.body, false)
-                        }
-                        ClassMember::GetterSetter(gs) => {
-                            self.check_mutating_calls_in_block(&gs.body, false)
-                        }
+                        ClassMember::Constructor(c) => self.check_mutating_calls_in_block(
+                            &c.body,
+                            StructThisImmutable::Mutable,
+                            false,
+                        ),
+                        ClassMember::Method(mt) => self.check_mutating_calls_in_block(
+                            &mt.body,
+                            StructThisImmutable::Mutable,
+                            false,
+                        ),
+                        ClassMember::GetterSetter(gs) => self.check_mutating_calls_in_block(
+                            &gs.body,
+                            StructThisImmutable::Mutable,
+                            false,
+                        ),
                     }
                 }
             }
             DeclKind::Variable(vs) => {
                 for vd in &vs.declarations {
                     if let Some(init) = &vd.init {
-                        self.check_mutating_calls_in_expr(init, in_struct_closure, false);
+                        self.check_mutating_calls_in_expr(init, this_imm, false);
                     }
                 }
             }
-            DeclKind::Using(us) => {
-                self.check_mutating_calls_in_expr(&us.init, in_struct_closure, false)
-            }
+            DeclKind::Using(us) => self.check_mutating_calls_in_expr(&us.init, this_imm, false),
             _ => {}
         }
     }
 
     /// Checks mutating calls inside a block, tracking whether we are inside a `struct` instance method.
-    fn check_mutating_calls_in_block(&mut self, block: &Block, in_struct_method: bool) {
+    fn check_mutating_calls_in_block(
+        &mut self,
+        block: &Block,
+        this_imm: StructThisImmutable,
+        in_struct_method: bool,
+    ) {
         for stmt in &block.statements {
-            self.check_mutating_calls_in_stmt(stmt, false, in_struct_method);
+            self.check_mutating_calls_in_stmt(stmt, this_imm, in_struct_method);
         }
     }
 
@@ -1272,64 +1316,44 @@ impl<'a> Pass4Checker<'a> {
     fn check_mutating_calls_in_stmt(
         &mut self,
         stmt: &Stmt,
-        in_struct_closure: bool,
+        this_imm: StructThisImmutable,
         in_struct_method: bool,
     ) {
         match &stmt.kind {
             StmtKind::Block(b) => {
                 for s in &b.statements {
-                    self.check_mutating_calls_in_stmt(s, in_struct_closure, in_struct_method);
+                    self.check_mutating_calls_in_stmt(s, this_imm, in_struct_method);
                 }
             }
             StmtKind::Unsafe(u) => {
                 for s in &u.block.statements {
-                    self.check_mutating_calls_in_stmt(s, in_struct_closure, in_struct_method);
+                    self.check_mutating_calls_in_stmt(s, this_imm, in_struct_method);
                 }
             }
             StmtKind::Variable(vs) => {
                 for vd in &vs.declarations {
                     if let Some(init) = &vd.init {
-                        self.check_mutating_calls_in_expr(
-                            init,
-                            in_struct_closure,
-                            in_struct_method,
-                        );
+                        self.check_mutating_calls_in_expr(init, this_imm, in_struct_method);
                     }
                 }
             }
             StmtKind::Using(us) => {
-                self.check_mutating_calls_in_expr(&us.init, in_struct_closure, in_struct_method);
+                self.check_mutating_calls_in_expr(&us.init, this_imm, in_struct_method);
             }
             StmtKind::If(i) => {
-                self.check_mutating_calls_in_expr(
-                    &i.condition,
-                    in_struct_closure,
-                    in_struct_method,
-                );
-                self.check_mutating_calls_in_stmt(
-                    &i.then_branch,
-                    in_struct_closure,
-                    in_struct_method,
-                );
+                self.check_mutating_calls_in_expr(&i.condition, this_imm, in_struct_method);
+                self.check_mutating_calls_in_stmt(&i.then_branch, this_imm, in_struct_method);
                 if let Some(eb) = &i.else_branch {
-                    self.check_mutating_calls_in_stmt(eb, in_struct_closure, in_struct_method);
+                    self.check_mutating_calls_in_stmt(eb, this_imm, in_struct_method);
                 }
             }
             StmtKind::While(w) => {
-                self.check_mutating_calls_in_expr(
-                    &w.condition,
-                    in_struct_closure,
-                    in_struct_method,
-                );
-                self.check_mutating_calls_in_stmt(&w.body, in_struct_closure, in_struct_method);
+                self.check_mutating_calls_in_expr(&w.condition, this_imm, in_struct_method);
+                self.check_mutating_calls_in_stmt(&w.body, this_imm, in_struct_method);
             }
             StmtKind::DoWhile(dw) => {
-                self.check_mutating_calls_in_stmt(&dw.body, in_struct_closure, in_struct_method);
-                self.check_mutating_calls_in_expr(
-                    &dw.condition,
-                    in_struct_closure,
-                    in_struct_method,
-                );
+                self.check_mutating_calls_in_stmt(&dw.body, this_imm, in_struct_method);
+                self.check_mutating_calls_in_expr(&dw.condition, this_imm, in_struct_method);
             }
             StmtKind::For(fs) => match fs.as_ref() {
                 ForStmt::Standard {
@@ -1345,7 +1369,7 @@ impl<'a> Pass4Checker<'a> {
                                     if let Some(ie) = &vd.init {
                                         self.check_mutating_calls_in_expr(
                                             ie,
-                                            in_struct_closure,
+                                            this_imm,
                                             in_struct_method,
                                         );
                                     }
@@ -1355,7 +1379,7 @@ impl<'a> Pass4Checker<'a> {
                                 for e in es {
                                     self.check_mutating_calls_in_expr(
                                         e,
-                                        in_struct_closure,
+                                        this_imm,
                                         in_struct_method,
                                     );
                                 }
@@ -1363,83 +1387,55 @@ impl<'a> Pass4Checker<'a> {
                         }
                     }
                     if let Some(t) = test {
-                        self.check_mutating_calls_in_expr(t, in_struct_closure, in_struct_method);
+                        self.check_mutating_calls_in_expr(t, this_imm, in_struct_method);
                     }
                     if let Some(upd) = update {
                         for e in upd {
-                            self.check_mutating_calls_in_expr(
-                                e,
-                                in_struct_closure,
-                                in_struct_method,
-                            );
+                            self.check_mutating_calls_in_expr(e, this_imm, in_struct_method);
                         }
                     }
-                    self.check_mutating_calls_in_stmt(body, in_struct_closure, in_struct_method);
+                    self.check_mutating_calls_in_stmt(body, this_imm, in_struct_method);
                 }
                 ForStmt::Iteration { iterable, body, .. } => {
-                    self.check_mutating_calls_in_expr(
-                        iterable,
-                        in_struct_closure,
-                        in_struct_method,
-                    );
-                    self.check_mutating_calls_in_stmt(body, in_struct_closure, in_struct_method);
+                    self.check_mutating_calls_in_expr(iterable, this_imm, in_struct_method);
+                    self.check_mutating_calls_in_stmt(body, this_imm, in_struct_method);
                 }
             },
             StmtKind::Labeled(ls) => {
-                self.check_mutating_calls_in_stmt(
-                    &ls.statement,
-                    in_struct_closure,
-                    in_struct_method,
-                );
+                self.check_mutating_calls_in_stmt(&ls.statement, this_imm, in_struct_method);
             }
             StmtKind::Return(r) => {
                 if let Some(v) = &r.value {
-                    self.check_mutating_calls_in_expr(v, in_struct_closure, in_struct_method);
+                    self.check_mutating_calls_in_expr(v, this_imm, in_struct_method);
                 }
             }
             StmtKind::Defer(d) => {
-                self.check_mutating_calls_in_stmt(
-                    &d.statement,
-                    in_struct_closure,
-                    in_struct_method,
-                );
+                self.check_mutating_calls_in_stmt(&d.statement, this_imm, in_struct_method);
             }
             StmtKind::Expr(e) => {
-                self.check_mutating_calls_in_expr(e, in_struct_closure, in_struct_method);
+                self.check_mutating_calls_in_expr(e, this_imm, in_struct_method);
             }
             StmtKind::Switch(sw) => {
-                self.check_mutating_calls_in_expr(&sw.target, in_struct_closure, in_struct_method);
+                self.check_mutating_calls_in_expr(&sw.target, this_imm, in_struct_method);
                 for case in &sw.cases {
                     match case {
                         SwitchCase::Case { guard, body, .. } => {
                             if let Some(g) = guard {
-                                self.check_mutating_calls_in_expr(
-                                    g,
-                                    in_struct_closure,
-                                    in_struct_method,
-                                );
+                                self.check_mutating_calls_in_expr(g, this_imm, in_struct_method);
                             }
                             for s in body {
-                                self.check_mutating_calls_in_stmt(
-                                    s,
-                                    in_struct_closure,
-                                    in_struct_method,
-                                );
+                                self.check_mutating_calls_in_stmt(s, this_imm, in_struct_method);
                             }
                         }
                         SwitchCase::Default { body, .. } => {
                             for s in body {
-                                self.check_mutating_calls_in_stmt(
-                                    s,
-                                    in_struct_closure,
-                                    in_struct_method,
-                                );
+                                self.check_mutating_calls_in_stmt(s, this_imm, in_struct_method);
                             }
                         }
                     }
                 }
             }
-            StmtKind::Decl(d) => self.check_mutating_calls_in_decl(d, in_struct_closure),
+            StmtKind::Decl(d) => self.check_mutating_calls_in_decl(d, this_imm),
             _ => {}
         }
     }
@@ -1448,7 +1444,7 @@ impl<'a> Pass4Checker<'a> {
     fn check_mutating_calls_in_expr(
         &mut self,
         expr: &Expr,
-        in_struct_closure: bool,
+        this_imm: StructThisImmutable,
         in_struct_method: bool,
     ) {
         match &expr.kind {
@@ -1472,7 +1468,7 @@ impl<'a> Pass4Checker<'a> {
                         _ => None,
                     };
                     if let Some(method_name) = mutating_label {
-                        match self.classify_receiver_mutability(recv, in_struct_closure) {
+                        match self.classify_receiver_mutability(recv, this_imm) {
                             ReceiverMutability::Mutable => {}
                             ReceiverMutability::Immutable(reason) => {
                                 self.diagnostics.push(diagnostic::mutating_method_on_const(
@@ -1497,24 +1493,26 @@ impl<'a> Pass4Checker<'a> {
                         }
                     }
                 }
-                self.check_mutating_calls_in_expr(callee, in_struct_closure, in_struct_method);
+                self.check_mutating_calls_in_expr(callee, this_imm, in_struct_method);
                 for arg in args {
-                    self.check_mutating_calls_in_expr(
-                        &arg.expr,
-                        in_struct_closure,
-                        in_struct_method,
-                    );
+                    self.check_mutating_calls_in_expr(&arg.expr, this_imm, in_struct_method);
                 }
             }
             ExprKind::ArrowFunction(arrow) => {
-                let nested_struct_closure = in_struct_closure || in_struct_method;
+                let nested_imm = match this_imm {
+                    StructThisImmutable::Mutable if !in_struct_method => {
+                        StructThisImmutable::Mutable
+                    }
+                    StructThisImmutable::AsyncMethod => StructThisImmutable::AsyncMethod,
+                    _ => StructThisImmutable::Closure,
+                };
                 match &arrow.body {
                     ArrowBody::Expr(e) => {
-                        self.check_mutating_calls_in_expr(e, nested_struct_closure, false);
+                        self.check_mutating_calls_in_expr(e, nested_imm, false);
                     }
                     ArrowBody::Block(b) => {
                         for s in &b.statements {
-                            self.check_mutating_calls_in_stmt(s, nested_struct_closure, false);
+                            self.check_mutating_calls_in_stmt(s, nested_imm, false);
                         }
                     }
                 }
@@ -1523,28 +1521,25 @@ impl<'a> Pass4Checker<'a> {
                 for m in members {
                     match m {
                         ObjectMember::Property { value, .. } => {
-                            self.check_mutating_calls_in_expr(
-                                value,
-                                in_struct_closure,
-                                in_struct_method,
-                            );
+                            self.check_mutating_calls_in_expr(value, this_imm, in_struct_method);
                         }
                         ObjectMember::Spread { expr, .. } => {
-                            self.check_mutating_calls_in_expr(
-                                expr,
-                                in_struct_closure,
-                                in_struct_method,
-                            );
+                            self.check_mutating_calls_in_expr(expr, this_imm, in_struct_method);
                         }
                         ObjectMember::Method(om) => {
-                            self.check_mutating_calls_in_block(&om.body, true);
+                            let m_imm = if om.is_async {
+                                StructThisImmutable::AsyncMethod
+                            } else {
+                                StructThisImmutable::Mutable
+                            };
+                            self.check_mutating_calls_in_block(&om.body, m_imm, !om.is_async);
                         }
                         ObjectMember::Shorthand { .. } => {}
                     }
                 }
             }
             _ => for_each_immediate_child_expr(expr, &mut |child| {
-                self.check_mutating_calls_in_expr(child, in_struct_closure, in_struct_method);
+                self.check_mutating_calls_in_expr(child, this_imm, in_struct_method);
             }),
         }
     }
@@ -1572,19 +1567,19 @@ impl<'a> Pass4Checker<'a> {
     fn classify_receiver_mutability(
         &self,
         recv: &Expr,
-        in_struct_closure: bool,
+        this_imm: StructThisImmutable,
     ) -> ReceiverMutability {
         let inner = unwrap_parens(recv);
         match &inner.kind {
-            ExprKind::This => {
-                if in_struct_closure {
-                    ReceiverMutability::Immutable(
-                        "`this` captured as an immutable snapshot inside a closure",
-                    )
-                } else {
-                    ReceiverMutability::Mutable
-                }
-            }
+            ExprKind::This => match this_imm {
+                StructThisImmutable::Mutable => ReceiverMutability::Mutable,
+                StructThisImmutable::Closure => ReceiverMutability::Immutable(
+                    "`this` captured as an immutable snapshot inside a closure",
+                ),
+                StructThisImmutable::AsyncMethod => ReceiverMutability::Immutable(
+                    "`this` captured as an immutable snapshot inside an `async` `struct` method",
+                ),
+            },
             ExprKind::Ident(_) => match self.module().resolution(inner.id) {
                 Some(Resolution::Symbol(sym)) => {
                     let info = self.symbols().get(sym);
@@ -1683,7 +1678,7 @@ impl<'a> Pass4Checker<'a> {
                 if parent_is_heap_ref {
                     ReceiverMutability::Mutable
                 } else {
-                    self.classify_receiver_mutability(parent, in_struct_closure)
+                    self.classify_receiver_mutability(parent, this_imm)
                 }
             }
             ExprKind::Index {
@@ -1725,7 +1720,7 @@ impl<'a> Pass4Checker<'a> {
                     self.types().get(unwrapped),
                     Ty::FixedArray { .. } | Ty::Tuple(_)
                 ) {
-                    return self.classify_receiver_mutability(parent, in_struct_closure);
+                    return self.classify_receiver_mutability(parent, this_imm);
                 }
                 ReceiverMutability::Temporary
             }
@@ -1871,9 +1866,16 @@ impl<'a> Pass4Checker<'a> {
         }
     }
 
-    /// Checks a function signature's return type (no borrows) and parameter types (no embedded borrows).
+    /// Checks a function signature's return type (no borrows) and parameter types (no borrows when `is_async`, otherwise no embedded borrows).
     fn check_fn_symbol_borrows(&mut self, sym_id: SymbolId, decl_span: Span, kind_label: &str) {
-        let Some(sig_ty) = self.symbols().get(sym_id).ty else {
+        let (Some(sig_ty), is_async) = (
+            self.symbols().get(sym_id).ty,
+            matches!(
+                self.symbols().get(sym_id).kind,
+                SymbolKind::Function { is_async: true, .. }
+                    | SymbolKind::Method { is_async: true, .. }
+            ),
+        ) else {
             return;
         };
         let Ty::Function(func) = self.types().get(sig_ty).clone() else {
@@ -1881,7 +1883,11 @@ impl<'a> Pass4Checker<'a> {
         };
         self.check_any_borrow(func.ret, decl_span, &format!("{} return type", kind_label));
         for p in &func.params {
-            self.check_embedded_borrow(p.ty, decl_span, &format!("{} parameter", kind_label));
+            if is_async {
+                self.check_any_borrow(p.ty, decl_span, "`async` function parameter");
+            } else {
+                self.check_embedded_borrow(p.ty, decl_span, &format!("{} parameter", kind_label));
+            }
         }
     }
 
@@ -2265,7 +2271,11 @@ impl<'a> Pass4Checker<'a> {
                     if let Ty::Function(func) = self.types().get(ty).clone() {
                         self.check_any_borrow(func.ret, expr.span, "closure return type");
                         for p in &func.params {
-                            self.check_embedded_borrow(p.ty, expr.span, "closure parameter");
+                            if arrow.is_async {
+                                self.check_any_borrow(p.ty, expr.span, "`async` closure parameter");
+                            } else {
+                                self.check_embedded_borrow(p.ty, expr.span, "closure parameter");
+                            }
                         }
                     }
                 }
@@ -2305,6 +2315,7 @@ impl<'a> Pass4Checker<'a> {
                     self.check_embedded_borrow(ty, expr.span, "composite value");
                 }
                 if let ExprKind::Object(members) = &expr.kind {
+                    let obj_ty = self.module().node_type(expr.id);
                     for m in members {
                         match m {
                             ObjectMember::Property { value, .. } => {
@@ -2314,6 +2325,30 @@ impl<'a> Pass4Checker<'a> {
                                 self.check_borrow_escape_in_expr(expr);
                             }
                             ObjectMember::Method(om) => {
+                                if om.is_async {
+                                    if let Some(ot) = obj_ty {
+                                        if let Ty::AnonymousStruct { methods, .. } =
+                                            self.types().get(ot).clone()
+                                        {
+                                            if let Some(am) = methods
+                                                .iter()
+                                                .find(|am| am.name == om.name.as_str())
+                                            {
+                                                if let Ty::Function(func) =
+                                                    self.types().get(am.sig).clone()
+                                                {
+                                                    for p in &func.params {
+                                                        self.check_any_borrow(
+                                                            p.ty,
+                                                            om.name.span,
+                                                            "`async` method parameter",
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 self.check_borrow_escape_in_block(&om.body);
                             }
                             ObjectMember::Shorthand { .. } => {}
@@ -2463,7 +2498,14 @@ impl<'a> Pass4Checker<'a> {
                     (self.collected.decl_symbols.get(&decl.id), f.body.as_ref())
                 {
                     let ret_ty = self.callable_return_ty(sym);
-                    self.check_callable_flow(body, ret_ty, f.name.span, f.name.as_str(), false);
+                    self.check_callable_flow(
+                        body,
+                        ret_ty,
+                        f.name.span,
+                        f.name.as_str(),
+                        false,
+                        f.is_async,
+                    );
                 }
             }
             DeclKind::SingleExtern(se) => {
@@ -2471,14 +2513,28 @@ impl<'a> Pass4Checker<'a> {
                     (self.collected.decl_symbols.get(&decl.id), se.body.as_ref())
                 {
                     let ret_ty = self.callable_return_ty(sym);
-                    self.check_callable_flow(body, ret_ty, se.name.span, se.name.as_str(), false);
+                    self.check_callable_flow(
+                        body,
+                        ret_ty,
+                        se.name.span,
+                        se.name.as_str(),
+                        false,
+                        false,
+                    );
                 }
             }
             DeclKind::Struct(st) => {
                 for m in &st.members {
                     match m {
                         StructMember::Constructor(c) => {
-                            self.check_callable_flow(&c.body, None, c.span, "constructor", true);
+                            self.check_callable_flow(
+                                &c.body,
+                                None,
+                                c.span,
+                                "constructor",
+                                true,
+                                false,
+                            );
                         }
                         StructMember::Method(mt) => {
                             let ret_ty = self
@@ -2492,6 +2548,7 @@ impl<'a> Pass4Checker<'a> {
                                 mt.name.span,
                                 mt.name.as_str(),
                                 false,
+                                mt.is_async,
                             );
                         }
                         StructMember::Field(_) => {}
@@ -2502,7 +2559,14 @@ impl<'a> Pass4Checker<'a> {
                 for m in &cls.members {
                     match m {
                         ClassMember::Constructor(c) => {
-                            self.check_callable_flow(&c.body, None, c.span, "constructor", true);
+                            self.check_callable_flow(
+                                &c.body,
+                                None,
+                                c.span,
+                                "constructor",
+                                true,
+                                false,
+                            );
                         }
                         ClassMember::Method(mt) => {
                             let ret_ty = self
@@ -2516,7 +2580,14 @@ impl<'a> Pass4Checker<'a> {
                                     (pid.span, pid.as_str())
                                 }
                             };
-                            self.check_callable_flow(&mt.body, ret_ty, m_span, m_name, false);
+                            self.check_callable_flow(
+                                &mt.body,
+                                ret_ty,
+                                m_span,
+                                m_name,
+                                false,
+                                mt.is_async,
+                            );
                         }
                         ClassMember::GetterSetter(gs) => {
                             let is_setter = matches!(gs.kind, kyanos_ast::AccessorKind::Set);
@@ -2532,7 +2603,9 @@ impl<'a> Pass4Checker<'a> {
                                 kyanos_ast::ClassElementName::Ident(id) => id.as_str(),
                                 kyanos_ast::ClassElementName::Private(pid) => pid.as_str(),
                             };
-                            self.check_callable_flow(&gs.body, ret_ty, gs.span, label, is_setter);
+                            self.check_callable_flow(
+                                &gs.body, ret_ty, gs.span, label, is_setter, false,
+                            );
                         }
                         ClassMember::Field(_) => {}
                     }
@@ -2559,6 +2632,7 @@ impl<'a> Pass4Checker<'a> {
         diag_span: Span,
         name: &str,
         disallow_return_check: bool,
+        is_async: bool,
     ) {
         let flow = self.analyze_block_flow(&body.statements);
         if disallow_return_check {
@@ -2567,8 +2641,16 @@ impl<'a> Pass4Checker<'a> {
         let Some(ret) = ret_ty else {
             return;
         };
-        if flow.falls_through && ret != self.types().void() && !self.types().is_error(ret) {
-            let ret_str = self.types().format_ty(ret, self.symbols());
+        let effective_ret = if is_async {
+            self.prelude().as_promise(self.types(), ret).unwrap_or(ret)
+        } else {
+            ret
+        };
+        if flow.falls_through
+            && effective_ret != self.types().void()
+            && !self.types().is_error(effective_ret)
+        {
+            let ret_str = self.types().format_ty(effective_ret, self.symbols());
             self.diagnostics.push(diagnostic::missing_return(
                 self.file_id,
                 diag_span,
@@ -2764,7 +2846,7 @@ impl<'a> Pass4Checker<'a> {
 
     /// Checks nested block-body arrow functions and object literal methods contained directly in `stmt`.
     fn check_nested_callables_in_stmt<'ast>(&mut self, stmt: &'ast Stmt) {
-        let mut arrows: Vec<(&'ast Block, Option<TyId>, Span)> = Vec::new();
+        let mut arrows: Vec<(&'ast Block, Option<TyId>, Span, bool)> = Vec::new();
         let mut obj_methods: Vec<(&'ast ObjectMethod, Option<TyId>)> = Vec::new();
         match &stmt.kind {
             StmtKind::Expr(e) => self.collect_shallow_callables(e, &mut arrows, &mut obj_methods),
@@ -2844,11 +2926,18 @@ impl<'a> Pass4Checker<'a> {
             _ => {}
         }
 
-        for (body, ret_ty, span) in arrows {
-            self.check_callable_flow(body, ret_ty, span, "<arrow>", false);
+        for (body, ret_ty, span, is_async) in arrows {
+            self.check_callable_flow(body, ret_ty, span, "<arrow>", false, is_async);
         }
         for (om, ret_ty) in obj_methods {
-            self.check_callable_flow(&om.body, ret_ty, om.name.span, om.name.as_str(), false);
+            self.check_callable_flow(
+                &om.body,
+                ret_ty,
+                om.name.span,
+                om.name.as_str(),
+                false,
+                om.is_async,
+            );
         }
     }
 
@@ -2856,7 +2945,7 @@ impl<'a> Pass4Checker<'a> {
     fn collect_shallow_callables<'ast>(
         &self,
         expr: &'ast Expr,
-        arrows: &mut Vec<(&'ast Block, Option<TyId>, Span)>,
+        arrows: &mut Vec<(&'ast Block, Option<TyId>, Span, bool)>,
         obj_methods: &mut Vec<(&'ast ObjectMethod, Option<TyId>)>,
     ) {
         match &expr.kind {
@@ -2869,7 +2958,7 @@ impl<'a> Pass4Checker<'a> {
                                 Ty::Function(f) => Some(f.ret),
                                 _ => None,
                             });
-                    arrows.push((body, ret_ty, expr.span));
+                    arrows.push((body, ret_ty, expr.span, arrow.is_async));
                 }
             }
             ExprKind::Object(members) => {
@@ -2911,6 +3000,1343 @@ impl<'a> Pass4Checker<'a> {
         self.module()
             .node_type(expr.id)
             .is_some_and(|t| t == self.types().never())
+    }
+
+    // -----------------------------------------------------------------------
+    // Sub-pass 4E: Concurrency Safety (`Channel<T>`, `spawn`, `Sendable`, E3009)
+    // -----------------------------------------------------------------------
+
+    /// Checks `Channel<T>` element `Sendable` constraints and `spawn` task safety (`E3009`).
+    fn run_concurrency_safety_pass(&mut self, program: &Program) {
+        // Phase 1: Validate concrete `Channel<T>` type arguments across declarations and expressions.
+        for elem in &program.elements {
+            self.check_channel_sendable_in_element(elem);
+        }
+
+        // Phase 2: Validate `spawn` tasks, captures, return types, and global/`static` accesses.
+        let mut top_mutated = HashSet::new();
+        for elem in &program.elements {
+            match elem {
+                SourceElement::Stmt(stmt) => {
+                    self.collect_mutated_locals_in_stmt(stmt, &mut top_mutated);
+                }
+                SourceElement::Decl(d) => match &d.kind {
+                    DeclKind::Variable(vs) => {
+                        for vd in &vs.declarations {
+                            if let Some(init) = &vd.init {
+                                self.collect_mutated_locals_in_expr(init, &mut top_mutated);
+                            }
+                        }
+                    }
+                    DeclKind::Using(us) => {
+                        self.collect_mutated_locals_in_expr(&us.init, &mut top_mutated);
+                    }
+                    _ => {}
+                },
+                SourceElement::Export(exp) => match &exp.kind {
+                    ExportKind::Default(e) => {
+                        self.collect_mutated_locals_in_expr(e, &mut top_mutated);
+                    }
+                    ExportKind::Decl(d) => match &d.kind {
+                        DeclKind::Variable(vs) => {
+                            for vd in &vs.declarations {
+                                if let Some(init) = &vd.init {
+                                    self.collect_mutated_locals_in_expr(init, &mut top_mutated);
+                                }
+                            }
+                        }
+                        DeclKind::Using(us) => {
+                            self.collect_mutated_locals_in_expr(&us.init, &mut top_mutated);
+                        }
+                        _ => {}
+                    },
+                    ExportKind::Named { .. } => {}
+                },
+                SourceElement::Import(_) => {}
+            }
+        }
+
+        for elem in &program.elements {
+            self.check_spawn_in_element(elem, &top_mutated);
+        }
+    }
+
+    /// Emits `E3009` once per `span` with the given message.
+    fn emit_not_sendable(&mut self, span: Span, message: String) {
+        if self.reported_sendable_spans.insert(span) {
+            self.diagnostics
+                .push(diagnostic::not_sendable(self.file_id, span, message));
+        }
+    }
+
+    /// Returns `true` if `ty` satisfies Kyanos's static `Sendable` contract under `type_arg_map`.
+    fn is_sendable_ty(
+        &self,
+        ty: TyId,
+        type_arg_map: &HashMap<SymbolId, TyId>,
+        active: &mut HashSet<TyId>,
+    ) -> bool {
+        if ty.is_dummy() {
+            return true;
+        }
+        // Resolve generic type parameters through the active instantiation map; uninstantiated
+        // parameters are deferred until instantiation or `spawn` boundary.
+        if let Ty::TypeParam { symbol, .. } = self.types().get(ty) {
+            return match type_arg_map.get(symbol).copied() {
+                Some(mapped) if mapped != ty => self.is_sendable_ty(mapped, type_arg_map, active),
+                _ => true,
+            };
+        }
+        if !active.insert(ty) {
+            return true;
+        }
+
+        let result =
+            match self.types().get(ty) {
+                Ty::Error | Ty::TypeVar(_) | Ty::IntLiteral(_) | Ty::SelfType => true,
+                Ty::Primitive(p) => !matches!(
+                    p,
+                    PrimitiveTy::Rawptr | PrimitiveTy::Void | PrimitiveTy::Never
+                ),
+                Ty::Pointer { .. } | Ty::Reference { .. } | Ty::Function(_) => false,
+                Ty::FixedArray { elem, .. } => self.is_sendable_ty(*elem, type_arg_map, active),
+                Ty::Tuple(elems) => elems
+                    .iter()
+                    .all(|&e| self.is_sendable_ty(e, type_arg_map, active)),
+                Ty::AnonymousStruct { fields, .. } => fields
+                    .iter()
+                    .all(|f| self.is_sendable_ty(f.ty, type_arg_map, active)),
+                Ty::Named { symbol, type_args } => {
+                    let p = self.prelude();
+                    if *symbol == p.channel {
+                        type_args
+                            .first()
+                            .is_some_and(|&elem| self.is_sendable_ty(elem, type_arg_map, active))
+                    } else if *symbol == p.promise
+                        || *symbol == p.object
+                        || *symbol == p.array
+                        || *symbol == p.readonly_array
+                        || *symbol == p.map
+                        || *symbol == p.readonly_map
+                        || *symbol == p.span
+                        || *symbol == p.readonly_span
+                    {
+                        false
+                    } else {
+                        match &self.symbols().get(*symbol).kind {
+                            SymbolKind::Class { .. } | SymbolKind::Interface { .. } => false,
+                            SymbolKind::Struct {
+                                type_params,
+                                fields,
+                                ..
+                            } => {
+                                let child_map =
+                                    self.build_type_arg_map(type_params, type_args, type_arg_map);
+                                fields.iter().all(|&f_sym| {
+                                    let info = self.symbols().get(f_sym);
+                                    if matches!(
+                                        info.kind,
+                                        SymbolKind::Field {
+                                            is_static: false,
+                                            ..
+                                        }
+                                    ) {
+                                        info.ty.is_none_or(|f_ty| {
+                                            self.is_sendable_ty(f_ty, &child_map, active)
+                                        })
+                                    } else {
+                                        true
+                                    }
+                                })
+                            }
+                            SymbolKind::Enum {
+                                type_params,
+                                member_scope,
+                                ..
+                            } => {
+                                let child_map =
+                                    self.build_type_arg_map(type_params, type_args, type_arg_map);
+                                self.symbols().scope(*member_scope).bindings().values().all(
+                                    |&m_sym| match &self.symbols().get(m_sym).kind {
+                                        SymbolKind::EnumVariant { payload_types, .. } => {
+                                            payload_types.iter().all(|(_, p_ty)| {
+                                                self.is_sendable_ty(*p_ty, &child_map, active)
+                                            })
+                                        }
+                                        _ => true,
+                                    },
+                                )
+                            }
+                            SymbolKind::TypeAlias {
+                                type_params,
+                                target: Some(target_ty),
+                            } => {
+                                let child_map =
+                                    self.build_type_arg_map(type_params, type_args, type_arg_map);
+                                self.is_sendable_ty(*target_ty, &child_map, active)
+                            }
+                            _ => false,
+                        }
+                    }
+                }
+                Ty::TypeParam { .. } => unreachable!("handled before active set insertion"),
+            };
+
+        active.remove(&ty);
+        result
+    }
+
+    /// Maps `type_params[i]` to resolved `type_args[i]` under `outer_map`.
+    fn build_type_arg_map(
+        &self,
+        type_params: &[SymbolId],
+        type_args: &[TyId],
+        outer_map: &HashMap<SymbolId, TyId>,
+    ) -> HashMap<SymbolId, TyId> {
+        let mut child = HashMap::with_capacity(type_params.len());
+        for (&tp, &arg) in type_params.iter().zip(type_args.iter()) {
+            let resolved = match self.types().get(arg) {
+                Ty::TypeParam { symbol, .. } => outer_map.get(symbol).copied().unwrap_or(arg),
+                _ => arg,
+            };
+            child.insert(tp, resolved);
+        }
+        child
+    }
+
+    /// Checks `Channel<T>` element `Sendable` constraints across a top-level [`SourceElement`].
+    fn check_channel_sendable_in_element(&mut self, elem: &SourceElement) {
+        match elem {
+            SourceElement::Decl(d) => self.check_channel_sendable_in_decl(d),
+            SourceElement::Export(exp) => match &exp.kind {
+                ExportKind::Decl(d) => self.check_channel_sendable_in_decl(d),
+                ExportKind::Default(e) => self.check_channel_sendable_in_expr(e),
+                ExportKind::Named { .. } => {}
+            },
+            SourceElement::Stmt(stmt) => self.check_channel_sendable_in_stmt(stmt),
+            SourceElement::Import(_) => {}
+        }
+    }
+
+    /// Checks `Channel<T>` element types inside a function/method/accessor signature symbol.
+    fn check_channel_sendable_in_fn_sym(&mut self, sym_id: SymbolId, span: Span) {
+        if let Some(sig_ty) = self.symbols().get(sym_id).ty {
+            self.check_channel_sendable_in_ty(sig_ty, span);
+        }
+    }
+
+    /// Checks `Channel<T>` element types inside a declaration and its nested bodies.
+    fn check_channel_sendable_in_decl(&mut self, decl: &Decl) {
+        match &decl.kind {
+            DeclKind::Function(f) => {
+                if let Some(&sym) = self.collected.decl_symbols.get(&decl.id) {
+                    self.check_channel_sendable_in_fn_sym(sym, f.span);
+                }
+                if let Some(body) = &f.body {
+                    self.check_channel_sendable_in_block(body);
+                }
+            }
+            DeclKind::SingleExtern(se) => {
+                if let Some(&sym) = self.collected.decl_symbols.get(&decl.id) {
+                    self.check_channel_sendable_in_fn_sym(sym, se.span);
+                }
+                if let Some(body) = &se.body {
+                    self.check_channel_sendable_in_block(body);
+                }
+            }
+            DeclKind::ExternBlock(eb) => {
+                for m in &eb.members {
+                    match m {
+                        ExternMember::Function(ef) => {
+                            if let Some(&sym) = self.collected.member_symbols.get(&ef.span) {
+                                self.check_channel_sendable_in_fn_sym(sym, ef.span);
+                            }
+                        }
+                        ExternMember::Variable(ev) => {
+                            if let Some(&sym) = self.collected.member_symbols.get(&ev.span) {
+                                if let Some(ty) = self.symbols().get(sym).ty {
+                                    self.check_channel_sendable_in_ty(ty, ev.span);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            DeclKind::Struct(st) => {
+                for m in &st.members {
+                    match m {
+                        StructMember::Field(f) => {
+                            if let Some(&sym) = self.collected.member_symbols.get(&f.span) {
+                                if let Some(ty) = self.symbols().get(sym).ty {
+                                    self.check_channel_sendable_in_ty(ty, f.span);
+                                }
+                            }
+                            if let Some(init) = &f.init {
+                                self.check_channel_sendable_in_expr(init);
+                            }
+                        }
+                        StructMember::Constructor(c) => {
+                            if let Some(&sym) = self.collected.member_symbols.get(&c.span) {
+                                self.check_channel_sendable_in_fn_sym(sym, c.span);
+                            }
+                            self.check_channel_sendable_in_block(&c.body);
+                        }
+                        StructMember::Method(mt) => {
+                            if let Some(&sym) = self.collected.member_symbols.get(&mt.span) {
+                                self.check_channel_sendable_in_fn_sym(sym, mt.span);
+                            }
+                            self.check_channel_sendable_in_block(&mt.body);
+                        }
+                    }
+                }
+            }
+            DeclKind::Class(cls) => {
+                for m in &cls.members {
+                    match m {
+                        ClassMember::Field(f) => {
+                            if let Some(&sym) = self.collected.member_symbols.get(&f.span) {
+                                if let Some(ty) = self.symbols().get(sym).ty {
+                                    self.check_channel_sendable_in_ty(ty, f.span);
+                                }
+                            }
+                            if let Some(init) = &f.init {
+                                self.check_channel_sendable_in_expr(init);
+                            }
+                        }
+                        ClassMember::Constructor(c) => {
+                            if let Some(&sym) = self.collected.member_symbols.get(&c.span) {
+                                self.check_channel_sendable_in_fn_sym(sym, c.span);
+                            }
+                            self.check_channel_sendable_in_block(&c.body);
+                        }
+                        ClassMember::Method(mt) => {
+                            if let Some(&sym) = self.collected.member_symbols.get(&mt.span) {
+                                self.check_channel_sendable_in_fn_sym(sym, mt.span);
+                            }
+                            self.check_channel_sendable_in_block(&mt.body);
+                        }
+                        ClassMember::GetterSetter(gs) => {
+                            if let Some(&sym) = self.collected.member_symbols.get(&gs.span) {
+                                self.check_channel_sendable_in_fn_sym(sym, gs.span);
+                            }
+                            self.check_channel_sendable_in_block(&gs.body);
+                        }
+                    }
+                }
+            }
+            DeclKind::Interface(iface) => {
+                for m in &iface.members {
+                    match m {
+                        InterfaceMember::Property(p) => {
+                            if let Some(&sym) = self.collected.member_symbols.get(&p.span) {
+                                if let Some(ty) = self.symbols().get(sym).ty {
+                                    self.check_channel_sendable_in_ty(ty, p.span);
+                                }
+                            }
+                        }
+                        InterfaceMember::Method(mt) => {
+                            if let Some(&sym) = self.collected.member_symbols.get(&mt.span) {
+                                self.check_channel_sendable_in_fn_sym(sym, mt.span);
+                            }
+                        }
+                        InterfaceMember::Index(idx) => {
+                            if let Some(&sym) = self.collected.member_symbols.get(&idx.span) {
+                                if let Some(ty) = self.symbols().get(sym).ty {
+                                    self.check_channel_sendable_in_ty(ty, idx.span);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            DeclKind::Enum(en) => {
+                for v in &en.variants {
+                    if let EnumVariant::Tuple { span, .. } = v {
+                        if let Some(&v_sym) = self.collected.member_symbols.get(span) {
+                            let payloads = match &self.symbols().get(v_sym).kind {
+                                SymbolKind::EnumVariant { payload_types, .. } => {
+                                    payload_types.clone()
+                                }
+                                _ => Vec::new(),
+                            };
+                            for (_, p_ty) in payloads {
+                                self.check_channel_sendable_in_ty(p_ty, *span);
+                            }
+                        }
+                    }
+                }
+            }
+            DeclKind::TypeAlias(ta) => {
+                if let Some(&sym) = self.collected.decl_symbols.get(&decl.id) {
+                    if let Some(ty) = self.symbols().get(sym).ty {
+                        self.check_channel_sendable_in_ty(ty, ta.span);
+                    }
+                }
+            }
+            DeclKind::Variable(vs) => {
+                for vd in &vs.declarations {
+                    self.check_channel_sendable_in_var_decl(vd);
+                }
+            }
+            DeclKind::Using(us) => {
+                if let Some(sym) = self.module().span_symbol(us.name.span) {
+                    if let Some(ty) = self.symbols().get(sym).ty {
+                        self.check_channel_sendable_in_ty(ty, us.span);
+                    }
+                }
+                self.check_channel_sendable_in_expr(&us.init);
+            }
+            DeclKind::Error => {}
+        }
+    }
+
+    /// Checks `Channel<T>` element types on a variable declarator and its initializer.
+    fn check_channel_sendable_in_var_decl(&mut self, vd: &VariableDecl) {
+        let mut bound_spans = Vec::new();
+        crate::pattern::collect_target_binding_spans(&vd.target, &mut bound_spans);
+        for (_, bspan) in bound_spans {
+            if let Some(sym) = self.module().span_symbol(bspan) {
+                if let Some(ty) = self.symbols().get(sym).ty {
+                    self.check_channel_sendable_in_ty(ty, vd.span);
+                }
+            }
+        }
+        if let Some(init) = &vd.init {
+            self.check_channel_sendable_in_expr(init);
+        }
+    }
+
+    /// Checks `Channel<T>` element types inside a block.
+    fn check_channel_sendable_in_block(&mut self, block: &Block) {
+        for stmt in &block.statements {
+            self.check_channel_sendable_in_stmt(stmt);
+        }
+    }
+
+    /// Checks `Channel<T>` element types inside a statement.
+    fn check_channel_sendable_in_stmt(&mut self, stmt: &Stmt) {
+        match &stmt.kind {
+            StmtKind::Block(b) => self.check_channel_sendable_in_block(b),
+            StmtKind::Unsafe(u) => self.check_channel_sendable_in_block(&u.block),
+            StmtKind::Variable(vs) => {
+                for vd in &vs.declarations {
+                    self.check_channel_sendable_in_var_decl(vd);
+                }
+            }
+            StmtKind::Using(us) => {
+                if let Some(sym) = self.module().span_symbol(us.name.span) {
+                    if let Some(ty) = self.symbols().get(sym).ty {
+                        self.check_channel_sendable_in_ty(ty, us.span);
+                    }
+                }
+                self.check_channel_sendable_in_expr(&us.init);
+            }
+            StmtKind::If(i) => {
+                self.check_channel_sendable_in_expr(&i.condition);
+                self.check_channel_sendable_in_stmt(&i.then_branch);
+                if let Some(eb) = &i.else_branch {
+                    self.check_channel_sendable_in_stmt(eb);
+                }
+            }
+            StmtKind::While(w) => {
+                self.check_channel_sendable_in_expr(&w.condition);
+                self.check_channel_sendable_in_stmt(&w.body);
+            }
+            StmtKind::DoWhile(dw) => {
+                self.check_channel_sendable_in_stmt(&dw.body);
+                self.check_channel_sendable_in_expr(&dw.condition);
+            }
+            StmtKind::For(fs) => match fs.as_ref() {
+                ForStmt::Standard {
+                    init,
+                    test,
+                    update,
+                    body,
+                } => {
+                    if let Some(fi) = init {
+                        match fi {
+                            ForInit::Let(decls) | ForInit::Const(decls) => {
+                                for vd in decls {
+                                    self.check_channel_sendable_in_var_decl(vd);
+                                }
+                            }
+                            ForInit::Expr(es) => {
+                                for e in es {
+                                    self.check_channel_sendable_in_expr(e);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(t) = test {
+                        self.check_channel_sendable_in_expr(t);
+                    }
+                    if let Some(upd) = update {
+                        for e in upd {
+                            self.check_channel_sendable_in_expr(e);
+                        }
+                    }
+                    self.check_channel_sendable_in_stmt(body);
+                }
+                ForStmt::Iteration {
+                    target,
+                    iterable,
+                    body,
+                    ..
+                } => {
+                    let mut bound_spans = Vec::new();
+                    crate::pattern::collect_target_binding_spans(target, &mut bound_spans);
+                    for (_, bspan) in bound_spans {
+                        if let Some(sym) = self.module().span_symbol(bspan) {
+                            if let Some(ty) = self.symbols().get(sym).ty {
+                                self.check_channel_sendable_in_ty(ty, bspan);
+                            }
+                        }
+                    }
+                    self.check_channel_sendable_in_expr(iterable);
+                    self.check_channel_sendable_in_stmt(body);
+                }
+            },
+            StmtKind::Labeled(ls) => self.check_channel_sendable_in_stmt(&ls.statement),
+            StmtKind::Return(r) => {
+                if let Some(v) = &r.value {
+                    self.check_channel_sendable_in_expr(v);
+                }
+            }
+            StmtKind::Defer(d) => self.check_channel_sendable_in_stmt(&d.statement),
+            StmtKind::Expr(e) => self.check_channel_sendable_in_expr(e),
+            StmtKind::Switch(sw) => {
+                self.check_channel_sendable_in_expr(&sw.target);
+                for case in &sw.cases {
+                    match case {
+                        SwitchCase::Case { guard, body, .. } => {
+                            if let Some(g) = guard {
+                                self.check_channel_sendable_in_expr(g);
+                            }
+                            for s in body {
+                                self.check_channel_sendable_in_stmt(s);
+                            }
+                        }
+                        SwitchCase::Default { body, .. } => {
+                            for s in body {
+                                self.check_channel_sendable_in_stmt(s);
+                            }
+                        }
+                    }
+                }
+            }
+            StmtKind::Decl(d) => self.check_channel_sendable_in_decl(d),
+            _ => {}
+        }
+    }
+
+    /// Checks `Channel<T>` element types inside expressions (`new`, `call`, `as`, `is`, arrows, object literals).
+    fn check_channel_sendable_in_expr(&mut self, expr: &Expr) {
+        match &expr.kind {
+            ExprKind::New { .. } | ExprKind::Call { .. } | ExprKind::Cast { .. } => {
+                if let Some(ty) = self.module().node_type(expr.id) {
+                    self.check_channel_sendable_in_ty(ty, expr.span);
+                }
+            }
+            ExprKind::TypeTest { .. } => {
+                if let Some(Resolution::Type(target_ty)) = self.module().resolution(expr.id) {
+                    self.check_channel_sendable_in_ty(target_ty, expr.span);
+                }
+            }
+            ExprKind::ArrowFunction(arrow) => {
+                if let Some(ty) = self.module().node_type(expr.id) {
+                    self.check_channel_sendable_in_ty(ty, expr.span);
+                }
+                match &arrow.body {
+                    ArrowBody::Expr(e) => self.check_channel_sendable_in_expr(e),
+                    ArrowBody::Block(b) => self.check_channel_sendable_in_block(b),
+                }
+                return;
+            }
+            ExprKind::Object(members) => {
+                if let Some(ty) = self.module().node_type(expr.id) {
+                    self.check_channel_sendable_in_ty(ty, expr.span);
+                }
+                for m in members {
+                    match m {
+                        ObjectMember::Property { value, .. } => {
+                            self.check_channel_sendable_in_expr(value);
+                        }
+                        ObjectMember::Spread { expr, .. } => {
+                            self.check_channel_sendable_in_expr(expr);
+                        }
+                        ObjectMember::Method(om) => {
+                            self.check_channel_sendable_in_block(&om.body);
+                        }
+                        ObjectMember::Shorthand { .. } => {}
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
+        for_each_immediate_child_expr(expr, &mut |child| {
+            self.check_channel_sendable_in_expr(child);
+        });
+    }
+
+    /// Recursively scans `ty` for any `Channel<elem>` whose concrete `elem` is not `Sendable`.
+    fn check_channel_sendable_in_ty(&mut self, ty: TyId, span: Span) {
+        let mut seen = HashSet::new();
+        self.check_channel_sendable_in_ty_inner(ty, span, &mut seen);
+    }
+
+    /// Inner cycle-guarded traversal for [`Self::check_channel_sendable_in_ty`].
+    fn check_channel_sendable_in_ty_inner(
+        &mut self,
+        ty: TyId,
+        span: Span,
+        seen: &mut HashSet<TyId>,
+    ) {
+        if ty.is_dummy() || !seen.insert(ty) {
+            return;
+        }
+        if let Some(elem_ty) = self.prelude().as_channel(self.types(), ty) {
+            if !self.is_sendable_ty(elem_ty, &HashMap::new(), &mut HashSet::new()) {
+                let elem_str = self.types().format_ty(elem_ty, self.symbols());
+                self.emit_not_sendable(
+                    span,
+                    format!("Channel element type `{}` is not `Sendable`", elem_str),
+                );
+            }
+            self.check_channel_sendable_in_ty_inner(elem_ty, span, seen);
+            return;
+        }
+        match self.types().get(ty).clone() {
+            Ty::Pointer { elem, .. } | Ty::Reference { elem, .. } | Ty::FixedArray { elem, .. } => {
+                self.check_channel_sendable_in_ty_inner(elem, span, seen);
+            }
+            Ty::Tuple(elems) => {
+                for e in elems {
+                    self.check_channel_sendable_in_ty_inner(e, span, seen);
+                }
+            }
+            Ty::AnonymousStruct {
+                fields, methods, ..
+            } => {
+                for f in fields {
+                    self.check_channel_sendable_in_ty_inner(f.ty, span, seen);
+                }
+                for m in methods {
+                    self.check_channel_sendable_in_ty_inner(m.sig, span, seen);
+                }
+            }
+            Ty::Function(func) => {
+                self.check_channel_sendable_in_ty_inner(func.ret, span, seen);
+                for p in func.params {
+                    self.check_channel_sendable_in_ty_inner(p.ty, span, seen);
+                }
+            }
+            Ty::Named { type_args, .. } => {
+                for a in type_args {
+                    self.check_channel_sendable_in_ty_inner(a, span, seen);
+                }
+            }
+            Ty::Primitive(_)
+            | Ty::TypeParam { .. }
+            | Ty::SelfType
+            | Ty::IntLiteral(_)
+            | Ty::TypeVar(_)
+            | Ty::Error => {}
+        }
+    }
+
+    /// Collects local variable/parameter symbols mutated anywhere inside `stmt` (including nested closures).
+    fn collect_mutated_locals_in_stmt(&self, stmt: &Stmt, out: &mut HashSet<SymbolId>) {
+        walk_exprs_in_stmt(stmt, &mut |e| self.record_mutated_local_expr(e, out));
+    }
+
+    /// Collects local variable/parameter symbols mutated anywhere inside `expr` (including nested closures).
+    fn collect_mutated_locals_in_expr(&self, expr: &Expr, out: &mut HashSet<SymbolId>) {
+        walk_expr_all(expr, &mut |e| self.record_mutated_local_expr(e, out));
+    }
+
+    /// Collects local variable/parameter symbols mutated anywhere inside `block` (including nested closures).
+    fn collect_mutated_locals_in_block(&self, block: &Block, out: &mut HashSet<SymbolId>) {
+        walk_exprs_in_block(block, true, &mut |e| self.record_mutated_local_expr(e, out));
+    }
+
+    /// Records the root local symbol of a single expression if it assigns, inc/decs, takes `&mut`, or calls a mutating value method.
+    fn record_mutated_local_expr(&self, expr: &Expr, out: &mut HashSet<SymbolId>) {
+        match &expr.kind {
+            ExprKind::Assign { target, .. } => {
+                self.record_value_root_local_sym(target, out);
+            }
+            ExprKind::UnaryPrefix {
+                op: PrefixUnaryOp::PreInc | PrefixUnaryOp::PreDec | PrefixUnaryOp::AddressOf,
+                target,
+            } => {
+                if let ExprKind::UnaryPrefix {
+                    op: PrefixUnaryOp::AddressOf,
+                    ..
+                } = &expr.kind
+                {
+                    if let Some(res_ty) = self.module().node_type(expr.id) {
+                        if matches!(
+                            self.types().get(res_ty),
+                            Ty::Reference { is_const: true, .. }
+                        ) {
+                            return;
+                        }
+                    }
+                }
+                self.record_value_root_local_sym(target, out);
+            }
+            ExprKind::UnaryPostfix {
+                op: PostfixUnaryOp::PostInc | PostfixUnaryOp::PostDec,
+                target,
+            } => {
+                self.record_value_root_local_sym(target, out);
+            }
+            ExprKind::Call { callee, .. } => {
+                let inner = unwrap_parens(callee);
+                if let ExprKind::Member {
+                    target: recv,
+                    property: MemberProperty::Ident(prop),
+                    is_optional: false,
+                } = &inner.kind
+                {
+                    let is_mut = match self.module().resolution(inner.id) {
+                        Some(Resolution::Member(m_sym)) => self.model.is_mutating_method(m_sym),
+                        Some(Resolution::AnonMethod(_)) => {
+                            self.is_mutating_anon_method_call(recv, prop.as_str())
+                        }
+                        _ => false,
+                    };
+                    if is_mut {
+                        self.record_value_root_local_sym(recv, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Inserts the root local variable symbol of `expr`, stopping before heap-reference indirections.
+    fn record_value_root_local_sym(&self, expr: &Expr, out: &mut HashSet<SymbolId>) {
+        match &expr.kind {
+            ExprKind::Parenthesized(inner) => self.record_value_root_local_sym(inner, out),
+            ExprKind::Ident(_) => {
+                if let Some(Resolution::Symbol(sym)) = self.module().resolution(expr.id) {
+                    if matches!(
+                        self.symbols().get(sym).kind,
+                        SymbolKind::Variable {
+                            is_global: false,
+                            ..
+                        }
+                    ) {
+                        out.insert(sym);
+                    }
+                }
+            }
+            ExprKind::Member { target, .. } | ExprKind::Index { target, .. } => {
+                let target_is_heap_ref = self.module().node_type(target.id).is_some_and(|ty| {
+                    match self.types().get(ty) {
+                        Ty::Pointer { .. } | Ty::Reference { .. } => true,
+                        Ty::Named { symbol, .. } => matches!(
+                            self.symbols().get(*symbol).kind,
+                            SymbolKind::Class { .. } | SymbolKind::Interface { .. }
+                        ),
+                        _ => false,
+                    }
+                });
+                if !target_is_heap_ref {
+                    self.record_value_root_local_sym(target, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Validates `spawn` tasks inside a top-level [`SourceElement`].
+    fn check_spawn_in_element(&mut self, elem: &SourceElement, top_mutated: &HashSet<SymbolId>) {
+        match elem {
+            SourceElement::Decl(d) => self.check_spawn_in_decl(d, top_mutated),
+            SourceElement::Export(exp) => match &exp.kind {
+                ExportKind::Decl(d) => self.check_spawn_in_decl(d, top_mutated),
+                ExportKind::Default(e) => self.check_spawn_in_expr(e, top_mutated, None),
+                ExportKind::Named { .. } => {}
+            },
+            SourceElement::Stmt(stmt) => self.check_spawn_in_stmt(stmt, top_mutated, None),
+            SourceElement::Import(_) => {}
+        }
+    }
+
+    /// Validates `spawn` tasks inside a declaration, building per-body mutated-local sets.
+    fn check_spawn_in_decl(&mut self, decl: &Decl, outer_mutated: &HashSet<SymbolId>) {
+        match &decl.kind {
+            DeclKind::Function(f) => {
+                if let Some(body) = &f.body {
+                    let mut mutated = HashSet::new();
+                    self.collect_mutated_locals_in_block(body, &mut mutated);
+                    self.check_spawn_in_block(body, &mutated, None);
+                }
+            }
+            DeclKind::SingleExtern(se) => {
+                if let Some(body) = &se.body {
+                    let mut mutated = HashSet::new();
+                    self.collect_mutated_locals_in_block(body, &mut mutated);
+                    self.check_spawn_in_block(body, &mutated, None);
+                }
+            }
+            DeclKind::Struct(st) => {
+                let owner_ty = self
+                    .collected
+                    .decl_symbols
+                    .get(&decl.id)
+                    .and_then(|&s| self.symbols().get(s).ty);
+                for m in &st.members {
+                    match m {
+                        StructMember::Field(f) => {
+                            if let Some(init) = &f.init {
+                                let mut mutated = HashSet::new();
+                                self.collect_mutated_locals_in_expr(init, &mut mutated);
+                                self.check_spawn_in_expr(init, &mutated, None);
+                            }
+                        }
+                        StructMember::Constructor(c) => {
+                            let mut mutated = HashSet::new();
+                            self.collect_mutated_locals_in_block(&c.body, &mut mutated);
+                            self.check_spawn_in_block(
+                                &c.body,
+                                &mutated,
+                                owner_ty.map(|t| (t, true)),
+                            );
+                        }
+                        StructMember::Method(mt) => {
+                            let mut mutated = HashSet::new();
+                            self.collect_mutated_locals_in_block(&mt.body, &mut mutated);
+                            let this_info = if mt.is_static {
+                                None
+                            } else {
+                                owner_ty.map(|t| (t, true))
+                            };
+                            self.check_spawn_in_block(&mt.body, &mutated, this_info);
+                        }
+                    }
+                }
+            }
+            DeclKind::Class(cls) => {
+                let owner_ty = self
+                    .collected
+                    .decl_symbols
+                    .get(&decl.id)
+                    .and_then(|&s| self.symbols().get(s).ty);
+                for m in &cls.members {
+                    match m {
+                        ClassMember::Field(f) => {
+                            if let Some(init) = &f.init {
+                                let mut mutated = HashSet::new();
+                                self.collect_mutated_locals_in_expr(init, &mut mutated);
+                                self.check_spawn_in_expr(init, &mutated, None);
+                            }
+                        }
+                        ClassMember::Constructor(c) => {
+                            let mut mutated = HashSet::new();
+                            self.collect_mutated_locals_in_block(&c.body, &mut mutated);
+                            self.check_spawn_in_block(
+                                &c.body,
+                                &mutated,
+                                owner_ty.map(|t| (t, false)),
+                            );
+                        }
+                        ClassMember::Method(mt) => {
+                            let mut mutated = HashSet::new();
+                            self.collect_mutated_locals_in_block(&mt.body, &mut mutated);
+                            let this_info = if mt.is_static {
+                                None
+                            } else {
+                                owner_ty.map(|t| (t, false))
+                            };
+                            self.check_spawn_in_block(&mt.body, &mutated, this_info);
+                        }
+                        ClassMember::GetterSetter(gs) => {
+                            let mut mutated = HashSet::new();
+                            self.collect_mutated_locals_in_block(&gs.body, &mut mutated);
+                            let this_info = if gs.is_static {
+                                None
+                            } else {
+                                owner_ty.map(|t| (t, false))
+                            };
+                            self.check_spawn_in_block(&gs.body, &mutated, this_info);
+                        }
+                    }
+                }
+            }
+            DeclKind::Variable(vs) => {
+                for vd in &vs.declarations {
+                    if let Some(init) = &vd.init {
+                        self.check_spawn_in_expr(init, outer_mutated, None);
+                    }
+                }
+            }
+            DeclKind::Using(us) => {
+                self.check_spawn_in_expr(&us.init, outer_mutated, None);
+            }
+            _ => {}
+        }
+    }
+
+    /// Validates `spawn` tasks inside a block.
+    fn check_spawn_in_block(
+        &mut self,
+        block: &Block,
+        mutated_locals: &HashSet<SymbolId>,
+        enclosing_this: Option<(TyId, bool)>,
+    ) {
+        for stmt in &block.statements {
+            self.check_spawn_in_stmt(stmt, mutated_locals, enclosing_this);
+        }
+    }
+
+    /// Validates `spawn` tasks inside a statement.
+    fn check_spawn_in_stmt(
+        &mut self,
+        stmt: &Stmt,
+        mutated_locals: &HashSet<SymbolId>,
+        enclosing_this: Option<(TyId, bool)>,
+    ) {
+        match &stmt.kind {
+            StmtKind::Block(b) => self.check_spawn_in_block(b, mutated_locals, enclosing_this),
+            StmtKind::Unsafe(u) => {
+                self.check_spawn_in_block(&u.block, mutated_locals, enclosing_this)
+            }
+            StmtKind::Variable(vs) => {
+                for vd in &vs.declarations {
+                    if let Some(init) = &vd.init {
+                        self.check_spawn_in_expr(init, mutated_locals, enclosing_this);
+                    }
+                }
+            }
+            StmtKind::Using(us) => {
+                self.check_spawn_in_expr(&us.init, mutated_locals, enclosing_this);
+            }
+            StmtKind::If(i) => {
+                self.check_spawn_in_expr(&i.condition, mutated_locals, enclosing_this);
+                self.check_spawn_in_stmt(&i.then_branch, mutated_locals, enclosing_this);
+                if let Some(eb) = &i.else_branch {
+                    self.check_spawn_in_stmt(eb, mutated_locals, enclosing_this);
+                }
+            }
+            StmtKind::While(w) => {
+                self.check_spawn_in_expr(&w.condition, mutated_locals, enclosing_this);
+                self.check_spawn_in_stmt(&w.body, mutated_locals, enclosing_this);
+            }
+            StmtKind::DoWhile(dw) => {
+                self.check_spawn_in_stmt(&dw.body, mutated_locals, enclosing_this);
+                self.check_spawn_in_expr(&dw.condition, mutated_locals, enclosing_this);
+            }
+            StmtKind::For(fs) => match fs.as_ref() {
+                ForStmt::Standard {
+                    init,
+                    test,
+                    update,
+                    body,
+                } => {
+                    if let Some(fi) = init {
+                        match fi {
+                            ForInit::Let(decls) | ForInit::Const(decls) => {
+                                for vd in decls {
+                                    if let Some(ie) = &vd.init {
+                                        self.check_spawn_in_expr(
+                                            ie,
+                                            mutated_locals,
+                                            enclosing_this,
+                                        );
+                                    }
+                                }
+                            }
+                            ForInit::Expr(es) => {
+                                for e in es {
+                                    self.check_spawn_in_expr(e, mutated_locals, enclosing_this);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(t) = test {
+                        self.check_spawn_in_expr(t, mutated_locals, enclosing_this);
+                    }
+                    if let Some(upd) = update {
+                        for e in upd {
+                            self.check_spawn_in_expr(e, mutated_locals, enclosing_this);
+                        }
+                    }
+                    self.check_spawn_in_stmt(body, mutated_locals, enclosing_this);
+                }
+                ForStmt::Iteration { iterable, body, .. } => {
+                    self.check_spawn_in_expr(iterable, mutated_locals, enclosing_this);
+                    self.check_spawn_in_stmt(body, mutated_locals, enclosing_this);
+                }
+            },
+            StmtKind::Labeled(ls) => {
+                self.check_spawn_in_stmt(&ls.statement, mutated_locals, enclosing_this);
+            }
+            StmtKind::Return(r) => {
+                if let Some(v) = &r.value {
+                    self.check_spawn_in_expr(v, mutated_locals, enclosing_this);
+                }
+            }
+            StmtKind::Defer(d) => {
+                self.check_spawn_in_stmt(&d.statement, mutated_locals, enclosing_this);
+            }
+            StmtKind::Expr(e) => self.check_spawn_in_expr(e, mutated_locals, enclosing_this),
+            StmtKind::Switch(sw) => {
+                self.check_spawn_in_expr(&sw.target, mutated_locals, enclosing_this);
+                for case in &sw.cases {
+                    match case {
+                        SwitchCase::Case { guard, body, .. } => {
+                            if let Some(g) = guard {
+                                self.check_spawn_in_expr(g, mutated_locals, enclosing_this);
+                            }
+                            for s in body {
+                                self.check_spawn_in_stmt(s, mutated_locals, enclosing_this);
+                            }
+                        }
+                        SwitchCase::Default { body, .. } => {
+                            for s in body {
+                                self.check_spawn_in_stmt(s, mutated_locals, enclosing_this);
+                            }
+                        }
+                    }
+                }
+            }
+            StmtKind::Decl(d) => self.check_spawn_in_decl(d, mutated_locals),
+            _ => {}
+        }
+    }
+
+    /// Validates `spawn` expressions, captures, return types, and global/`static` accesses inside `expr`.
+    fn check_spawn_in_expr(
+        &mut self,
+        expr: &Expr,
+        mutated_locals: &HashSet<SymbolId>,
+        enclosing_this: Option<(TyId, bool)>,
+    ) {
+        match &expr.kind {
+            ExprKind::UnaryPrefix {
+                op: PrefixUnaryOp::Spawn,
+                target,
+            } => {
+                self.validate_spawn_expr(expr, target, mutated_locals, enclosing_this);
+            }
+            ExprKind::Object(members) => {
+                let obj_ty = self.module().node_type(expr.id);
+                for m in members {
+                    match m {
+                        ObjectMember::Property { value, .. } => {
+                            self.check_spawn_in_expr(value, mutated_locals, enclosing_this);
+                        }
+                        ObjectMember::Spread { expr, .. } => {
+                            self.check_spawn_in_expr(expr, mutated_locals, enclosing_this);
+                        }
+                        ObjectMember::Method(om) => {
+                            let mut inner_mutated = HashSet::new();
+                            self.collect_mutated_locals_in_block(&om.body, &mut inner_mutated);
+                            self.check_spawn_in_block(
+                                &om.body,
+                                &inner_mutated,
+                                obj_ty.map(|t| (t, true)),
+                            );
+                        }
+                        ObjectMember::Shorthand { .. } => {}
+                    }
+                }
+            }
+            ExprKind::ArrowFunction(arrow) => match &arrow.body {
+                ArrowBody::Expr(e) => {
+                    self.check_spawn_in_expr(e, mutated_locals, enclosing_this);
+                }
+                ArrowBody::Block(b) => {
+                    self.check_spawn_in_block(b, mutated_locals, enclosing_this);
+                }
+            },
+            _ => for_each_immediate_child_expr(expr, &mut |child| {
+                self.check_spawn_in_expr(child, mutated_locals, enclosing_this);
+            }),
+        }
+    }
+
+    /// Validates a single `spawn target` expression against static `Sendable` and capture rules.
+    fn validate_spawn_expr(
+        &mut self,
+        spawn_expr: &Expr,
+        target: &Expr,
+        mutated_locals: &HashSet<SymbolId>,
+        enclosing_this: Option<(TyId, bool)>,
+    ) {
+        // 1. Validate flattened return type is `Sendable` (allowing `void` / `never`).
+        if let Some(spawn_ty) = self.module().node_type(spawn_expr.id) {
+            if let Some(ret_inner) = self.prelude().as_promise(self.types(), spawn_ty) {
+                if ret_inner != self.types().void()
+                    && ret_inner != self.types().never()
+                    && !self.types().is_error(ret_inner)
+                    && !self.is_sendable_ty(ret_inner, &HashMap::new(), &mut HashSet::new())
+                {
+                    let ret_str = self.types().format_ty(ret_inner, self.symbols());
+                    self.emit_not_sendable(
+                        spawn_expr.span,
+                        format!(
+                            "Return type `{}` of `spawn` task is not `Sendable`",
+                            ret_str
+                        ),
+                    );
+                }
+            }
+        }
+
+        // 2. Restrict operand to a direct closure literal or top-level/static function reference.
+        let inner = unwrap_parens(target);
+        match &inner.kind {
+            ExprKind::ArrowFunction(arrow) => {
+                let captures = self
+                    .module()
+                    .closure_captures(inner.id)
+                    .map(|s| s.to_vec())
+                    .unwrap_or_default();
+                for cap in captures {
+                    match cap.target {
+                        CaptureTarget::Local(sym_id) => {
+                            let (sym_name, sym_ty, is_mutable_binding) = {
+                                let info = self.symbols().get(sym_id);
+                                let is_mut = matches!(
+                                    info.kind,
+                                    SymbolKind::Variable {
+                                        binding: BindingKind::Let
+                                            | BindingKind::Param
+                                            | BindingKind::RestParam,
+                                        ..
+                                    }
+                                );
+                                (info.name.clone(), info.ty, is_mut)
+                            };
+                            if let Some(cap_ty) = sym_ty {
+                                if !self.is_sendable_ty(
+                                    cap_ty,
+                                    &HashMap::new(),
+                                    &mut HashSet::new(),
+                                ) {
+                                    let ty_str = self.types().format_ty(cap_ty, self.symbols());
+                                    self.emit_not_sendable(
+                                        cap.span,
+                                        format!(
+                                            "Cannot capture non-`Sendable` variable `{}` of type `{}` in `spawn`",
+                                            sym_name, ty_str
+                                        ),
+                                    );
+                                }
+                            }
+                            if is_mutable_binding && mutated_locals.contains(&sym_id) {
+                                self.emit_not_sendable(
+                                    cap.span,
+                                    format!(
+                                        "Cannot capture mutable variable `{}` that is reassigned or mutated across a `spawn` boundary",
+                                        sym_name
+                                    ),
+                                );
+                            }
+                        }
+                        CaptureTarget::This { .. } => {
+                            let allowed = enclosing_this.is_some_and(|(owner_ty, is_value)| {
+                                is_value
+                                    && self.is_sendable_ty(
+                                        owner_ty,
+                                        &HashMap::new(),
+                                        &mut HashSet::new(),
+                                    )
+                            });
+                            if !allowed {
+                                self.emit_not_sendable(
+                                    cap.span,
+                                    "Cannot capture non-`Sendable` `this` across a `spawn` boundary"
+                                        .to_string(),
+                                );
+                            }
+                        }
+                    }
+                }
+
+                // Check direct global/`static` accesses inside the spawned closure (including nested closures).
+                let mut violations: Vec<(Span, String)> = Vec::new();
+                let check_expr = |e: &Expr, out: &mut Vec<(Span, String)>| {
+                    self.check_spawn_shared_state_expr(e, out);
+                };
+                match &arrow.body {
+                    ArrowBody::Expr(e) => {
+                        walk_expr_all(e, &mut |ex| check_expr(ex, &mut violations))
+                    }
+                    ArrowBody::Block(b) => {
+                        walk_exprs_in_block(b, true, &mut |ex| check_expr(ex, &mut violations))
+                    }
+                }
+                for (span, msg) in violations {
+                    self.emit_not_sendable(span, msg);
+                }
+
+                // Also recurse to validate any nested `spawn` inside the spawned closure body.
+                match &arrow.body {
+                    ArrowBody::Expr(e) => {
+                        self.check_spawn_in_expr(e, mutated_locals, enclosing_this);
+                    }
+                    ArrowBody::Block(b) => {
+                        self.check_spawn_in_block(b, mutated_locals, enclosing_this);
+                    }
+                }
+            }
+            ExprKind::Ident(_) => {
+                let is_top_level_fn = matches!(
+                    self.module().resolution(inner.id),
+                    Some(Resolution::Symbol(sym))
+                        if matches!(self.symbols().get(sym).kind, SymbolKind::Function { .. })
+                );
+                if !is_top_level_fn {
+                    self.maybe_emit_indirect_spawn_error(inner);
+                }
+            }
+            ExprKind::Member {
+                is_optional: false, ..
+            } => {
+                let is_static_method = matches!(
+                    self.module().resolution(inner.id),
+                    Some(Resolution::Member(sym))
+                        if matches!(
+                            self.symbols().get(sym).kind,
+                            SymbolKind::Method { is_static: true, .. }
+                        )
+                );
+                if !is_static_method {
+                    self.maybe_emit_indirect_spawn_error(inner);
+                }
+            }
+            _ => {
+                self.maybe_emit_indirect_spawn_error(inner);
+                self.check_spawn_in_expr(target, mutated_locals, enclosing_this);
+            }
+        }
+    }
+
+    /// Emits `E3009` if `inner` is a valid zero-argument function value that is not a direct closure or top-level/static function ref.
+    fn maybe_emit_indirect_spawn_error(&mut self, inner: &Expr) {
+        let Some(ty) = self.module().node_type(inner.id) else {
+            return;
+        };
+        if let Ty::Function(f) = self.types().get(ty) {
+            if f.type_param_count == 0 && f.params.is_empty() && !f.is_variadic {
+                self.emit_not_sendable(
+                    inner.span,
+                    "`spawn` requires a direct closure literal or top-level/static function reference so captures can be statically verified as `Sendable`"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    /// Checks a single expression inside a `spawn` body for illegal global or `static` field accesses.
+    fn check_spawn_shared_state_expr(&self, expr: &Expr, out: &mut Vec<(Span, String)>) {
+        match &expr.kind {
+            ExprKind::Ident(_) => {
+                let Some(Resolution::Symbol(sym_id)) = self.module().resolution(expr.id) else {
+                    return;
+                };
+                if sym_id == self.prelude().console {
+                    return;
+                }
+                let info = self.symbols().get(sym_id);
+                match &info.kind {
+                    SymbolKind::Variable {
+                        binding: BindingKind::Let,
+                        is_global: true,
+                    } => {
+                        out.push((
+                            expr.span,
+                            format!(
+                                "Cannot access mutable global variable `{}` inside `spawn`",
+                                info.name
+                            ),
+                        ));
+                    }
+                    SymbolKind::Variable {
+                        binding: BindingKind::Const | BindingKind::Using,
+                        is_global: true,
+                    } => {
+                        if let Some(gty) = info.ty {
+                            if !self.is_sendable_ty(gty, &HashMap::new(), &mut HashSet::new()) {
+                                let ty_str = self.types().format_ty(gty, self.symbols());
+                                out.push((
+                                    expr.span,
+                                    format!(
+                                        "Cannot access non-`Sendable` global variable `{}` of type `{}` inside `spawn`",
+                                        info.name, ty_str
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    SymbolKind::ExternVar {
+                        is_const: false, ..
+                    } => {
+                        out.push((
+                            expr.span,
+                            format!(
+                                "Cannot access mutable `extern` variable `{}` inside `spawn`",
+                                info.name
+                            ),
+                        ));
+                    }
+                    SymbolKind::ExternVar { is_const: true, .. } => {
+                        if let Some(gty) = info.ty {
+                            if !self.is_sendable_ty(gty, &HashMap::new(), &mut HashSet::new()) {
+                                let ty_str = self.types().format_ty(gty, self.symbols());
+                                out.push((
+                                    expr.span,
+                                    format!(
+                                        "Cannot access non-`Sendable` `extern` variable `{}` of type `{}` inside `spawn`",
+                                        info.name, ty_str
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ExprKind::Member { .. } => {
+                if let Some(Resolution::Member(sym_id)) = self.module().resolution(expr.id) {
+                    let info = self.symbols().get(sym_id);
+                    if let SymbolKind::Field {
+                        is_static: true,
+                        is_readonly,
+                        ..
+                    } = &info.kind
+                    {
+                        if !*is_readonly {
+                            out.push((
+                                expr.span,
+                                format!(
+                                    "Cannot access mutable `static` field `{}` inside `spawn`",
+                                    info.name
+                                ),
+                            ));
+                        } else if let Some(fty) = info.ty {
+                            if !self.is_sendable_ty(fty, &HashMap::new(), &mut HashSet::new()) {
+                                let ty_str = self.types().format_ty(fty, self.symbols());
+                                out.push((
+                                    expr.span,
+                                    format!(
+                                        "Cannot access non-`Sendable` `static` field `{}` of type `{}` inside `spawn`",
+                                        info.name, ty_str
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     // -----------------------------------------------------------------------

@@ -8,6 +8,7 @@
 //!
 //! All semantic analysis tests live under `tests/compiler/tests/sema_tests/`.
 
+mod async_concurrency_test;
 mod check_core_test;
 mod collect_test;
 mod collections_objects_test;

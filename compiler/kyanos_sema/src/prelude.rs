@@ -106,6 +106,15 @@ pub struct PreludeSymbols {
     pub disposable: SymbolId,
     pub disposable_dispose: SymbolId,
 
+    pub promise: SymbolId,
+    pub promise_t: SymbolId,
+
+    pub channel: SymbolId,
+    pub channel_t: SymbolId,
+    pub channel_ctor: SymbolId,
+    pub channel_send: SymbolId,
+    pub channel_recv: SymbolId,
+
     pub console: SymbolId,
     pub console_type: SymbolId,
     pub console_write: SymbolId,
@@ -625,6 +634,7 @@ impl PreludeSymbols {
             vec![array_map_u],
             &[("fn", FnParamTy::required(array_map_cb_ty))],
             array_map_ret_ty,
+            false,
         );
 
         let readonly_array_member_scope =
@@ -702,6 +712,7 @@ impl PreludeSymbols {
             vec![readonly_array_map_u],
             &[("fn", FnParamTy::required(readonly_array_map_cb_ty))],
             readonly_array_map_ret_ty,
+            false,
         );
 
         let span_length =
@@ -1083,6 +1094,104 @@ impl PreludeSymbols {
             )
             .expect("Prelude `panic` must not collide");
 
+        // ---------------------------------------------------------------------
+        // 9. Promise<T> and Channel<T> (async / concurrency primitives)
+        // ---------------------------------------------------------------------
+        let promise_member_scope =
+            symbols.create_scope(ScopeKind::Type(SymbolId::DUMMY), Some(prelude_scope));
+        let promise = symbols
+            .declare(
+                prelude_scope,
+                builtin_symbol(
+                    "Promise",
+                    SymbolKind::Class {
+                        type_params: Vec::new(),
+                        member_scope: promise_member_scope,
+                        base_class: Some(object_ty),
+                        implements: Vec::new(),
+                        constructor: None,
+                    },
+                ),
+            )
+            .expect("Prelude `Promise` must not collide");
+        symbols.scope_mut(promise_member_scope).kind = ScopeKind::Type(promise);
+        let (promise_t, promise_t_ty) = declare_builtin_type_param(symbols, types, promise, "T", 0);
+        let promise_self_ty = types.intern_named(promise, vec![promise_t_ty]);
+        symbols.get_mut(promise).ty = Some(promise_self_ty);
+        if let SymbolKind::Class { type_params, .. } = &mut symbols.get_mut(promise).kind {
+            type_params.push(promise_t);
+        }
+
+        let channel_member_scope =
+            symbols.create_scope(ScopeKind::Type(SymbolId::DUMMY), Some(prelude_scope));
+        let channel = symbols
+            .declare(
+                prelude_scope,
+                builtin_symbol(
+                    "Channel",
+                    SymbolKind::Class {
+                        type_params: Vec::new(),
+                        member_scope: channel_member_scope,
+                        base_class: Some(object_ty),
+                        implements: Vec::new(),
+                        constructor: None,
+                    },
+                ),
+            )
+            .expect("Prelude `Channel` must not collide");
+        symbols.scope_mut(channel_member_scope).kind = ScopeKind::Type(channel);
+        let (channel_t, channel_t_ty) = declare_builtin_type_param(symbols, types, channel, "T", 0);
+        let channel_self_ty = types.intern_named(channel, vec![channel_t_ty]);
+        symbols.get_mut(channel).ty = Some(channel_self_ty);
+
+        let channel_ctor_sig = types.intern_function(FunctionTy {
+            type_param_count: 0,
+            params: Vec::new(),
+            is_variadic: false,
+            ret: types.void(),
+            type_predicate: None,
+        });
+        let channel_ctor = symbols.declare_unbound(
+            builtin_symbol(
+                "constructor",
+                SymbolKind::Constructor {
+                    owner: channel,
+                    params: Vec::new(),
+                    body_scope: None,
+                },
+            )
+            .with_ty(channel_ctor_sig),
+        );
+        if let SymbolKind::Class {
+            type_params,
+            constructor,
+            ..
+        } = &mut symbols.get_mut(channel).kind
+        {
+            type_params.push(channel_t);
+            *constructor = Some(channel_ctor);
+        }
+
+        let channel_send = declare_builtin_method(
+            symbols,
+            types,
+            channel,
+            channel_member_scope,
+            "send",
+            &[("value", FnParamTy::required(channel_t_ty))],
+            types.void(),
+        );
+        let channel_recv_ret_ty = types.intern_named(promise, vec![channel_t_ty]);
+        let channel_recv = declare_builtin_async_method(
+            symbols,
+            types,
+            channel,
+            channel_member_scope,
+            "recv",
+            &[],
+            channel_recv_ret_ty,
+        );
+
         Self {
             object,
             object_ty,
@@ -1160,6 +1269,13 @@ impl PreludeSymbols {
             readonly_map_values,
             disposable,
             disposable_dispose,
+            promise,
+            promise_t,
+            channel,
+            channel_t,
+            channel_ctor,
+            channel_send,
+            channel_recv,
             console,
             console_type,
             console_write,
@@ -1214,6 +1330,38 @@ impl PreludeSymbols {
     #[inline]
     pub fn readonly_map_ty(&self, types: &mut TypeInterner, key: TyId, value: TyId) -> TyId {
         types.intern_named(self.readonly_map, vec![key, value])
+    }
+
+    /// Constructs the normalized [`TyId`] for `Promise<inner>`.
+    #[inline]
+    pub fn promise_ty(&self, types: &mut TypeInterner, inner: TyId) -> TyId {
+        types.intern_named(self.promise, vec![inner])
+    }
+
+    /// Constructs the normalized [`TyId`] for `Channel<elem>`.
+    #[inline]
+    pub fn channel_ty(&self, types: &mut TypeInterner, elem: TyId) -> TyId {
+        types.intern_named(self.channel, vec![elem])
+    }
+
+    /// Returns the inner `T` if `ty` is `Promise<T>`.
+    pub fn as_promise(&self, types: &TypeInterner, ty: TyId) -> Option<TyId> {
+        match types.get(ty) {
+            Ty::Named { symbol, type_args } if *symbol == self.promise && type_args.len() == 1 => {
+                Some(type_args[0])
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns the element type `T` if `ty` is `Channel<T>`.
+    pub fn as_channel(&self, types: &TypeInterner, ty: TyId) -> Option<TyId> {
+        match types.get(ty) {
+            Ty::Named { symbol, type_args } if *symbol == self.channel && type_args.len() == 1 => {
+                Some(type_args[0])
+            }
+            _ => None,
+        }
     }
 
     /// Returns the inner `T` if `ty` is `Option<T>`.
@@ -1461,6 +1609,30 @@ fn declare_builtin_method(
         Vec::new(),
         params,
         ret,
+        false,
+    )
+}
+
+/// Declares a non-generic built-in `async` method on `owner` inside `member_scope`.
+fn declare_builtin_async_method(
+    symbols: &mut SymbolTable,
+    types: &mut TypeInterner,
+    owner: SymbolId,
+    member_scope: ScopeId,
+    name: &str,
+    params: &[(&str, FnParamTy)],
+    ret: TyId,
+) -> SymbolId {
+    declare_builtin_generic_method(
+        symbols,
+        types,
+        owner,
+        member_scope,
+        name,
+        Vec::new(),
+        params,
+        ret,
+        true,
     )
 }
 
@@ -1475,6 +1647,7 @@ fn declare_builtin_generic_method(
     type_params: Vec<SymbolId>,
     params: &[(&str, FnParamTy)],
     ret: TyId,
+    is_async: bool,
 ) -> SymbolId {
     let mut param_syms = Vec::with_capacity(params.len());
     let mut fn_params = Vec::with_capacity(params.len());
@@ -1515,7 +1688,7 @@ fn declare_builtin_generic_method(
                 SymbolKind::Method {
                     owner,
                     is_static: false,
-                    is_async: false,
+                    is_async,
                     is_private_ident: false,
                     type_params,
                     params: param_syms,

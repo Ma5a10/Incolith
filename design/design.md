@@ -303,7 +303,9 @@ TypeScript ライクなオブジェクト記法を、キーの記述形式によ
    - 各スレッドは独立したヒープを保持。通常の `class` の ORC 参照カウント操作は **非アトミック命令（最高速・オーバーヘッドゼロ）** で動作し、C言語並みのスループットを実現。
 2. **所有権ムーブによるスレッド間通信 (Move Semantics)**:
    - `Channel<T>` や `spawn()` を介してスレッド間でヒープオブジェクトを受け渡す際、送信側スレッドから受信側スレッドへ **所有権のムーブ（移動）** が行われる。
-   - スレッド境界を越えられる型 `T` は、現行の静的 Sendable 検査段階では「プリミティブ型」「不変型 `string`」「`Channel<Sendable>`」「全メンバが Sendable な値型（`struct` / `enum` / タプル / `T[N]` / 匿名構造体 / `Option` / `Result`）」に限定する。非アトミック ORC 参照型（`class` / `Array` / `Map` / `Object` / 動的 `interface`）・生ポインタ・Second-class 借用、および再代入される `let` 変数の `spawn` キャプチャはコンパイルエラーとする（未再代入の Sendable キャプチャは許可、`Isolated` 所有権ムーブは将来の HIR 拡張で対応）。
+   - スレッド境界を越えられる型 `T` は、現行の静的 Sendable 検査段階（診断コード `E3009`）では「プリミティブ型（`void`/`never`/`rawptr` を除く）」「不変型 `string`」「`Channel<Sendable>`」「全メンバが Sendable な値型（`struct` / `enum` / タプル / `T[N]` / 匿名構造体 / `Option` / `Result`）」に限定する。非アトミック ORC 参照型（`class` / `Array` / `ReadonlyArray` / `Map` / `ReadonlyMap` / `Object` / `Promise` / 動的 `interface`）・生ポインタ・Second-class 借用・関数型は非 `Sendable` とする。
+   - `Channel<T>` は具象型が非 `Sendable` な場合に型注釈・型エイリアス・`new Channel<T>()` 解決時点で即 `E3009` とする（未具象の型パラメータは具象化・`spawn` 境界で検査）。
+   - `spawn` 境界では、非 `Sendable` 型・再代入または変更される `let`/仮引数（`spawn` 前後を問わない）・非 `Sendable` な `this`（`class` の `this` や非 `Sendable` な `struct` の `this`）・非 `Sendable` 戻り値型（`void`/`never` 除く）・グローバル `let` および非 `readonly` `static` フィールドへの直接参照/変更（`const` グローバル / `readonly static` の `Sendable` 値・`console` は許可）をすべて `E3009` で禁止する（未再代入の `Sendable` キャプチャおよび `Sendable` な `struct` の `this` 値コピーキャプチャは許可、`Isolated` 所有権ムーブは将来の HIR 拡張で対応）。
 3. **同期プリミティブとしての `Channel<T>`**:
    - `Channel<T>` 自体は例外的にスレッドセーフ（アトミック参照カウント）な同期プリミティブとして管理され、複数スレッド間でのハンドル共有が可能。受信操作は非同期環境では `await ch.recv()` による非ブロッキング待機、同期スレッドではブロッキング受信をサポート。
 4. **値型のゼロコスト共有**:
@@ -875,13 +877,16 @@ delete config["port"];
 ### 5.11 非同期処理 & スレッド並列 (Async/Await, Spawn & Channels)
 
 * **`async` / `await` (スタックレスコルーチン)**:
-  - 明示戻り値型は `Promise<T>` 必須。戻り値型を省略した非再帰 `async` 関数は、本体から `T`（値付き `return` がなければ `void`）を推論して自動的に `Promise<T>` でラップする。I/O待ち（通信やディスク読み書き）の間に別タスクを協調的に実行。
-  - `await expr` は `async` コンテキスト内でのみ使用可能とし、`expr` の型が `Promise<T>` であることを検査して `T` を返す。
+  - `new Promise<T>()` の直接生成は禁止（`E2005`、`async` 関数呼び出しおよび `spawn` 生成専用）。
+  - 明示戻り値型は `Promise<T>` 必須（非 `Promise` は `E2001`、型述語戻り値 `x is T` は `E1008` で禁止）。戻り値型を省略した非再帰 `async` 関数は、本体から `T`（値付き `return` がなければ `void`）を推論して自動的に `Promise<T>` でラップする。
+  - **厳格戻り値型付け（暗黙フラット化なし）**: `async` 本体内の `return expr` は常に内側型 `T` に対して検査し、別の `Promise<T>` を返す場合は明示的に `return await expr` を要求する。
+  - `await expr` は `async` 関数・メソッド・アロー・匿名構造体メソッド内および **モジュールトップレベル文**（ES Modules / TypeScript 準拠）で使用可能とし、`defer` 内・デフォルト引数内・フィールド初期化子・通常の同期関数内での使用は `E3006` で禁止する。`expr` の型が `Promise<T>` であることを検査し（違反は `E2005`）、式全体の型として `T` を返す。
+  - **安全性制約**: `async` 関数の仮引数での Second-class 借用（`&T`, `&const T`, `Span<T>`, `ReadonlySpan<T>`）は `E3007` で禁止する。`struct` / 匿名構造体の `async` メソッドは許可するが、`this` は値コピースナップショット扱いとし、本体内での `this` 書き換え・可変 `&this`（`E3002`）および変更メソッド呼び出し（`E3003`）を禁止する。
   - 同一スレッド（イベントループ）内で動作するため、ORCの参照カウントは非アトミックのまま最高速に処理される。
 * **`spawn` (CPU並列タスク実行)**:
-  - 被演算子は 0 引数関数型 `() => T` 専用とし、ワーカースレッド（スレッドプール）に計算タスクをオフロードして `Promise<T>` を返却する（`() => Promise<T>` を渡した場合は `Promise<T>` へフラット化）。
+  - 被演算子は 0 引数関数型 `() => T` の **直接のクロージャリテラル** または **トップレベル/静的関数参照** のみ許可し（キャプチャ有無が静的に不明な一般の関数型変数/式は `E3009`）、ワーカースレッド（スレッドプール）に計算タスクをオフロードして `Promise<T>` を返却する（`() => Promise<T>` を渡した場合は 1 段階フラット化して `Promise<T>` を返す）。
   - メインスレッドはブロックされず、`await` で結果を回収可能。
-  - 現行の静的 Sendable 検査規則（4.3 参照）により、非 Sendable 型および再代入される `let` 変数のキャプチャはコンパイルエラーとなる。
+  - 現行の静的 Sendable 検査規則（4.3 参照）により、非 `Sendable` なキャプチャ/戻り値型、再代入される `let` 変数のキャプチャ、およびグローバル `let` / 非 `readonly` `static` フィールドへの直接アクセスは `E3009` となる。
 * **`Channel<T>` (所有権ムーブ通信)**:
   - スレッド間でデータを安全にストリーミング送受信するためのパイプライン。
 

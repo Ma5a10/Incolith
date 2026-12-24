@@ -56,6 +56,7 @@ pub enum SemaErrorCode {
     InvalidControlFlowContext,
     ReferenceEscape,
     BorrowConflict,
+    NotSendable,
 
     // E4xxx: C-FFI & unsafe
     UnsafeRequired,
@@ -111,6 +112,7 @@ impl SemaErrorCode {
             Self::InvalidControlFlowContext => "E3006",
             Self::ReferenceEscape => "E3007",
             Self::BorrowConflict => "E3008",
+            Self::NotSendable => "E3009",
 
             Self::UnsafeRequired => "E4001",
             Self::NotFfiSafe => "E4002",
@@ -517,5 +519,12 @@ pub fn reference_escape(file_id: FileId, span: Span, message: impl Into<String>)
 pub fn borrow_conflict(file_id: FileId, span: Span, message: impl Into<String>) -> Diagnostic {
     Diagnostic::error(message)
         .with_code(SemaErrorCode::BorrowConflict.as_str())
+        .with_primary_span(file_id, span)
+}
+
+/// Builds a thread-safety / `Sendable` violation error (`E3009`).
+pub fn not_sendable(file_id: FileId, span: Span, message: impl Into<String>) -> Diagnostic {
+    Diagnostic::error(message)
+        .with_code(SemaErrorCode::NotSendable.as_str())
         .with_primary_span(file_id, span)
 }

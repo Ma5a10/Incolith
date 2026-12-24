@@ -1211,6 +1211,7 @@ impl<'a, 'b> Resolver<'a, 'b> {
             tp_scope,
             None,
             true,
+            func.is_async,
         );
         let type_param_count = func
             .type_parameters
@@ -1418,6 +1419,7 @@ impl<'a, 'b> Resolver<'a, 'b> {
             m_tp_scope,
             owner_ctx,
             true,
+            method.is_async,
         );
         let type_param_count = method
             .type_parameters
@@ -1460,6 +1462,7 @@ impl<'a, 'b> Resolver<'a, 'b> {
             m_tp_scope,
             owner_ctx,
             true,
+            method.is_async,
         );
         let type_param_count = method
             .type_parameters
@@ -1644,6 +1647,7 @@ impl<'a, 'b> Resolver<'a, 'b> {
                         &method.params,
                         m_tp_scope,
                         owner_ctx,
+                        false,
                         false,
                     );
                     let type_param_count = method
@@ -2141,6 +2145,7 @@ impl<'a, 'b> Resolver<'a, 'b> {
         scope: ScopeId,
         owner_ctx: Option<OwnerTypeCtx>,
         allow_omitted: bool,
+        is_async: bool,
     ) -> (TyId, Option<TypePredicateTy>) {
         match ret {
             None => {
@@ -2150,8 +2155,32 @@ impl<'a, 'b> Resolver<'a, 'b> {
                     (self.types.void(), None)
                 }
             }
-            Some(ReturnType::Type(ty_node)) => (self.resolve_type(ty_node, scope, owner_ctx), None),
+            Some(ReturnType::Type(ty_node)) => {
+                let ty = self.resolve_type(ty_node, scope, owner_ctx);
+                if is_async
+                    && !self.types.is_error(ty)
+                    && self.prelude.as_promise(self.types, ty).is_none()
+                {
+                    let found = self.types.format_ty(ty, self.symbols);
+                    self.diagnostics.push(
+                        diagnostic::type_mismatch(self.file_id, ty_node.span, "Promise<T>", &found)
+                            .with_hint(
+                                "Explicit return type of an `async` function must be `Promise<T>`.",
+                            ),
+                    );
+                    return (self.types.error(), None);
+                }
+                (ty, None)
+            }
             Some(ReturnType::Predicate(pred)) => {
+                if is_async {
+                    self.diagnostics.push(diagnostic::invalid_declaration(
+                        self.file_id,
+                        pred.span,
+                        "`async` function cannot declare a type predicate return type",
+                    ));
+                    return (self.types.error(), None);
+                }
                 let target_ty = self.resolve_type(&pred.ty, scope, owner_ctx);
                 let param_index = params.params.iter().position(|p| match &p.target {
                     BindingTarget::Ident(id) => id.as_str() == pred.target.as_str(),
@@ -2497,6 +2526,7 @@ impl<'a, 'b> Resolver<'a, 'b> {
                         &m.params,
                         m_scope,
                         owner_ctx,
+                        false,
                         false,
                     );
                     let sig = self.types.intern_function(FunctionTy {

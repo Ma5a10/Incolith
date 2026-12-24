@@ -94,6 +94,7 @@ pub(crate) struct FnCheckState {
     pub forbidden_default_params: HashSet<String>,
     pub closure_stack: Vec<ClosureFrame>,
     pub is_async: bool,
+    pub allow_top_level_await: bool,
     pub defer_depth: usize,
     pub defer_loop_base: usize,
     pub defer_label_base: usize,
@@ -119,6 +120,7 @@ impl FnCheckState {
             forbidden_default_params: HashSet::new(),
             closure_stack: Vec::new(),
             is_async: false,
+            allow_top_level_await: true,
             defer_depth: 0,
             defer_loop_base: 0,
             defer_label_base: 0,
@@ -140,6 +142,13 @@ impl FnCheckState {
     #[inline]
     pub fn in_struct_closure(&self) -> bool {
         self.closure_stack.iter().any(|f| f.in_struct_method)
+    }
+
+    /// Returns `true` when `this` refers to an immutable snapshot of a `struct` value (inside a closure or `async` method).
+    #[inline]
+    pub fn is_immutable_struct_this(&self) -> bool {
+        self.in_struct_closure()
+            || (self.is_async && self.owner_type.is_some_and(|o| o.is_struct && !o.is_static))
     }
 }
 
@@ -882,6 +891,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             forbidden_default_params: HashSet::new(),
             closure_stack: Vec::new(),
             is_async: false,
+            allow_top_level_await: false,
             defer_depth: 0,
             defer_loop_base: 0,
             defer_label_base: 0,
@@ -936,10 +946,23 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         });
 
         let ret_mode = match explicit_ret {
-            Some(expected) => ReturnMode::Explicit {
-                expected,
-                disallow_value: entry.disallow_return_value,
-            },
+            Some(expected) => {
+                let inner_expected = if entry.is_async {
+                    if self.types.is_error(expected) {
+                        expected
+                    } else {
+                        self.prelude
+                            .as_promise(self.types, expected)
+                            .unwrap_or_else(|| self.types.error())
+                    }
+                } else {
+                    expected
+                };
+                ReturnMode::Explicit {
+                    expected: inner_expected,
+                    disallow_value: entry.disallow_return_value,
+                }
+            }
             None => ReturnMode::Infer { inferred: None },
         };
 
@@ -955,6 +978,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             forbidden_default_params: HashSet::new(),
             closure_stack: Vec::new(),
             is_async: entry.is_async,
+            allow_top_level_await: false,
             defer_depth: 0,
             defer_loop_base: 0,
             defer_label_base: 0,
@@ -995,7 +1019,12 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         if let ReturnMode::Infer { inferred } = &self.state.ret_mode {
             let ret_ty = inferred.unwrap_or_else(|| self.types.void());
             let resolved_ret = self.state.infer.resolve_deep(self.types, ret_ty);
-            self.set_callable_return_ty(sym_id, resolved_ret);
+            let final_ret = if entry.is_async {
+                self.prelude.promise_ty(self.types, resolved_ret)
+            } else {
+                resolved_ret
+            };
+            self.set_callable_return_ty(sym_id, final_ret);
         }
 
         self.finalize_current_scope();

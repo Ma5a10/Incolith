@@ -241,6 +241,20 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 );
                 self.state.infer.resolve_shallow(self.types, found)
             }
+            ExprKind::UnaryPrefix {
+                op: PrefixUnaryOp::Await,
+                target,
+            } => {
+                let found = self.check_await(expr, target, Some(expected));
+                self.record_node_type(expr.id, found)
+            }
+            ExprKind::UnaryPrefix {
+                op: PrefixUnaryOp::Spawn,
+                target,
+            } => {
+                let found = self.check_spawn(expr, target, Some(expected));
+                self.record_node_type(expr.id, found)
+            }
             ExprKind::Literal(lit) => match &lit.kind {
                 LiteralKind::Integer(int_lit) => {
                     let lit_ty = self.state.infer.fresh_int_literal(
@@ -678,8 +692,11 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 }
                 self.record_local_capture(sym_id, span);
                 if self.state.flow.is_unassigned(sym_id) {
-                    self.diagnostics
-                        .push(diagnostic::use_before_assignment(self.file_id, span, name));
+                    self.diagnostics.push(diagnostic::use_before_assignment(
+                        self.file_id,
+                        span,
+                        name,
+                    ));
                 }
                 if !self.state.suppress_flow_narrowing {
                     if let Some(narrowed) = self.state.flow.narrowed_type(sym_id) {
@@ -817,19 +834,9 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             }
             PrefixUnaryOp::Delete => self.synth_delete(expr, target),
             PrefixUnaryOp::Try => self.synth_try(expr, target),
-            PrefixUnaryOp::Await => {
-                if self.state.defer_depth > 0 {
-                    self.diagnostics.push(diagnostic::invalid_control_flow(
-                        self.file_id,
-                        expr.span,
-                        "Cannot use `await` inside a `defer` statement",
-                    ));
-                }
-                // Phase 5 Stage 4 validates full async context and Promise<T> unwrapping.
-                self.synth_expr(target);
-                self.types.error()
-            }
-            PrefixUnaryOp::Spawn | PrefixUnaryOp::Typeof => self.types.error(),
+            PrefixUnaryOp::Await => self.check_await(expr, target, None),
+            PrefixUnaryOp::Spawn => self.check_spawn(expr, target, None),
+            PrefixUnaryOp::Typeof => self.types.error(),
         }
     }
 
@@ -896,7 +903,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                         "`try` operator cannot be used inside a constructor or setter",
                     ));
                 } else if !self.types.is_error(expected) {
-                    // Phase 5 Stage 4 unwraps `Promise<inner>` here when `self.state.is_async`.
+                    // For `async` functions, `ReturnMode::Explicit.expected` is already unwrapped from `Promise<inner>`.
                     let enclosing_ret = expected;
                     if let Some((_, outer_err)) = self.prelude.as_result(self.types, enclosing_ret)
                     {
@@ -913,13 +920,21 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                         );
                     } else {
                         let exp_str = self.types.format_ty(expected, self.symbols);
-                        self.diagnostics.push(diagnostic::invalid_control_flow(
-                            self.file_id,
-                            expr.span,
+                        let msg = if self.state.is_async {
+                            format!(
+                                "`try` operator requires enclosing `async` function to return `Promise<Result<_, E>>`, found `Promise<{}>`",
+                                exp_str
+                            )
+                        } else {
                             format!(
                                 "`try` operator requires enclosing function to return `Result<_, E>`, found `{}`",
                                 exp_str
-                            ),
+                            )
+                        };
+                        self.diagnostics.push(diagnostic::invalid_control_flow(
+                            self.file_id,
+                            expr.span,
+                            msg,
                         ));
                     }
                 }
@@ -932,6 +947,177 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         }
 
         self.state.infer.resolve_shallow(self.types, ok_ty)
+    }
+
+    /// Type-checks `await expr`, validating `async` / top-level context and unwrapping `Promise<T>`.
+    fn check_await(
+        &mut self,
+        expr: &'ast Expr,
+        target: &'ast Expr,
+        expected: Option<TyId>,
+    ) -> TyId {
+        if self.state.defer_depth > 0 {
+            self.diagnostics.push(diagnostic::invalid_control_flow(
+                self.file_id,
+                expr.span,
+                "Cannot use `await` inside a `defer` statement",
+            ));
+        } else if self.state.in_default_arg
+            || (!self.state.is_async && !self.state.allow_top_level_await)
+        {
+            self.diagnostics.push(diagnostic::invalid_control_flow(
+                self.file_id,
+                expr.span,
+                "`await` can only be used inside an `async` function or at module top level",
+            ));
+        }
+
+        let resolved_expected = expected
+            .map(|e| self.state.infer.resolve_shallow(self.types, e))
+            .filter(|&e| !e.is_dummy() && !self.types.is_error(e));
+
+        let raw_ty = if let Some(exp) = resolved_expected {
+            let exp_promise = self.prelude.promise_ty(self.types, exp);
+            self.check_await_target_with_context(target, exp_promise)
+        } else {
+            self.synth_expr(target)
+        };
+        let target_ty = self.state.infer.resolve_shallow(self.types, raw_ty);
+        if self.types.is_error(target_ty) {
+            return self.types.error();
+        }
+
+        let Some(inner) = self.prelude.as_promise(self.types, target_ty) else {
+            let found = self.types.format_ty(target_ty, self.symbols);
+            self.diagnostics.push(diagnostic::invalid_cast_or_operator(
+                self.file_id,
+                expr.span,
+                format!("`await` operand must be a `Promise<T>`, found `{}`", found),
+            ));
+            return self.types.error();
+        };
+
+        if let Some(exp) = resolved_expected {
+            self.state.infer.check_assignable(
+                self.types,
+                self.symbols,
+                self.prelude,
+                self.diagnostics,
+                self.file_id,
+                self.options.pointer_width,
+                inner,
+                exp,
+                expr.span,
+            );
+        }
+        self.state.infer.resolve_shallow(self.types, inner)
+    }
+
+    /// Propagates `Promise<expected>` only into nested `spawn(...)` operands to avoid duplicate `E2001`/`E2005` on non-Promises.
+    fn check_await_target_with_context(&mut self, target: &'ast Expr, exp_promise: TyId) -> TyId {
+        match &target.kind {
+            ExprKind::Parenthesized(inner) => {
+                let ty = self.check_await_target_with_context(inner, exp_promise);
+                self.record_node_type(target.id, ty)
+            }
+            ExprKind::UnaryPrefix {
+                op: PrefixUnaryOp::Spawn,
+                target: spawn_target,
+            } => {
+                let ty = self.check_spawn(target, spawn_target, Some(exp_promise));
+                self.record_node_type(target.id, ty)
+            }
+            _ => self.synth_expr(target),
+        }
+    }
+
+    /// Type-checks `spawn expr`, requiring a zero-argument `() => T` operand and flattening `Promise<T>`.
+    fn check_spawn(
+        &mut self,
+        expr: &'ast Expr,
+        target: &'ast Expr,
+        expected: Option<TyId>,
+    ) -> TyId {
+        let resolved_expected = expected
+            .map(|e| self.state.infer.resolve_shallow(self.types, e))
+            .filter(|&e| !e.is_dummy() && !self.types.is_error(e));
+
+        let unwrapped = unwrap_parens(target);
+        let raw_ty = if let (Some(exp), ExprKind::ArrowFunction(arrow)) =
+            (resolved_expected, &unwrapped.kind)
+        {
+            if let Some(exp_inner) = self.prelude.as_promise(self.types, exp) {
+                let expected_task_ret = if arrow.is_async { exp } else { exp_inner };
+                let expected_fn_ty = self.types.intern_function(FunctionTy {
+                    type_param_count: 0,
+                    params: Vec::new(),
+                    is_variadic: false,
+                    ret: expected_task_ret,
+                    type_predicate: None,
+                });
+                self.check_expr(target, expected_fn_ty)
+            } else {
+                self.synth_expr(target)
+            }
+        } else {
+            self.synth_expr(target)
+        };
+
+        let target_ty = self.state.infer.resolve_shallow(self.types, raw_ty);
+        if self.types.is_error(target_ty) {
+            return self.types.error();
+        }
+
+        let fn_ty = match self.types.get(target_ty).clone() {
+            Ty::Function(f) => f,
+            _ => {
+                let found = self.types.format_ty(target_ty, self.symbols);
+                self.diagnostics.push(diagnostic::invalid_cast_or_operator(
+                    self.file_id,
+                    expr.span,
+                    format!(
+                        "`spawn` operand must be a zero-argument function `() => T`, found `{}`",
+                        found
+                    ),
+                ));
+                return self.types.error();
+            }
+        };
+
+        if fn_ty.type_param_count != 0 || !fn_ty.params.is_empty() || fn_ty.is_variadic {
+            let found = self.types.format_ty(target_ty, self.symbols);
+            self.diagnostics.push(diagnostic::argument_count_mismatch(
+                self.file_id,
+                expr.span,
+                format!(
+                    "`spawn` task function must take zero arguments `() => T`, found `{}`",
+                    found
+                ),
+            ));
+            return self.types.error();
+        }
+
+        // Flatten a single layer of `Promise<T>` returned by an `async` task closure or function.
+        let inner = self
+            .prelude
+            .as_promise(self.types, fn_ty.ret)
+            .unwrap_or(fn_ty.ret);
+        let result_ty = self.prelude.promise_ty(self.types, inner);
+
+        if let Some(exp) = resolved_expected {
+            self.state.infer.check_assignable(
+                self.types,
+                self.symbols,
+                self.prelude,
+                self.diagnostics,
+                self.file_id,
+                self.options.pointer_width,
+                result_ty,
+                exp,
+                expr.span,
+            );
+        }
+        self.state.infer.resolve_shallow(self.types, result_ty)
     }
 
     /// Type-checks a postfix non-null assertion `expr!`, requiring an `Option<T>` operand.
@@ -1429,15 +1615,14 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                         left,
                         right,
                     } => {
-                        let candidate = if is_null_literal(right)
-                            || self.is_unshadowed_none_expr(right)
-                        {
-                            Some(left.as_ref())
-                        } else if is_null_literal(left) || self.is_unshadowed_none_expr(left) {
-                            Some(right.as_ref())
-                        } else {
-                            None
-                        };
+                        let candidate =
+                            if is_null_literal(right) || self.is_unshadowed_none_expr(right) {
+                                Some(left.as_ref())
+                            } else if is_null_literal(left) || self.is_unshadowed_none_expr(left) {
+                                Some(right.as_ref())
+                            } else {
+                                None
+                            };
                         if let Some(target_expr) = candidate {
                             if let Some(sym_id) = self.narrowable_ident_symbol(target_expr) {
                                 if let Some(decl_ty) = self.symbols.get(sym_id).ty {
@@ -1518,7 +1703,9 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             ExprKind::Ident(_) => self
                 .symbols
                 .lookup(self.state.current_scope, "None")
-                .is_some_and(|sym| matches!(self.symbols.get(sym).kind, SymbolKind::EnumVariant { .. })),
+                .is_some_and(|sym| {
+                    matches!(self.symbols.get(sym).kind, SymbolKind::EnumVariant { .. })
+                }),
             _ => true,
         }
     }
@@ -1989,17 +2176,23 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             }
             ExprKind::This => {
                 if is_root {
-                    if addressable_only && self.state.in_struct_closure() {
-                        Err(LvalueError::Immutable(
-                            "Cannot take mutable reference to `this` inside a closure in a `struct` method",
-                        ))
+                    if addressable_only && self.state.is_immutable_struct_this() {
+                        let msg = if self.state.in_struct_closure() {
+                            "Cannot take mutable reference to `this` inside a closure in a `struct` method"
+                        } else {
+                            "Cannot take mutable reference to `this` inside an `async` method of a `struct`"
+                        };
+                        Err(LvalueError::Immutable(msg))
                     } else {
                         Err(LvalueError::NotAssignable)
                     }
-                } else if self.state.in_struct_closure() {
-                    Err(LvalueError::Immutable(
-                        "Cannot mutate `this` inside a closure in a `struct` method; `this` is captured as an immutable snapshot",
-                    ))
+                } else if self.state.is_immutable_struct_this() {
+                    let msg = if self.state.in_struct_closure() {
+                        "Cannot mutate `this` inside a closure in a `struct` method; `this` is captured as an immutable snapshot"
+                    } else {
+                        "Cannot mutate `this` inside an `async` method of a `struct`; `this` is captured as an immutable snapshot"
+                    };
+                    Err(LvalueError::Immutable(msg))
                 } else {
                     Ok(true)
                 }
@@ -3855,6 +4048,18 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         self.module
             .set_resolution(callee.id, Resolution::Symbol(sym_id));
 
+        if sym_id == self.prelude.promise {
+            self.diagnostics.push(diagnostic::invalid_cast_or_operator(
+                self.file_id,
+                expr.span,
+                "Cannot instantiate `Promise<T>` directly with `new`; use an `async` function or `spawn`",
+            ));
+            for arg in args {
+                self.synth_expr(&arg.expr);
+            }
+            return self.types.error();
+        }
+
         let (type_params, is_class, is_struct, own_ctor) = match &self.symbols.get(sym_id).kind {
             SymbolKind::Class {
                 type_params,
@@ -5545,6 +5750,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         let saved_forbidden_params = std::mem::take(&mut self.state.forbidden_default_params);
         let saved_closures = std::mem::take(&mut self.state.closure_stack);
         let saved_is_async = self.state.is_async;
+        let saved_allow_top_level_await = self.state.allow_top_level_await;
         let saved_defer_depth = self.state.defer_depth;
         let saved_defer_loop_base = self.state.defer_loop_base;
         let saved_defer_label_base = self.state.defer_label_base;
@@ -5706,20 +5912,60 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         }
 
         let (explicit_ret, type_predicate) = match &method.return_type {
-            Some(ReturnType::Type(ty_node)) => (Some(self.resolve_ast_type(ty_node)), None),
+            Some(ReturnType::Type(ty_node)) => {
+                let ty = self.resolve_ast_type(ty_node);
+                if method.is_async
+                    && !self.types.is_error(ty)
+                    && self.prelude.as_promise(self.types, ty).is_none()
+                {
+                    let found = self.types.format_ty(ty, self.symbols);
+                    self.diagnostics.push(
+                        diagnostic::type_mismatch(self.file_id, ty_node.span, "Promise<T>", &found)
+                            .with_hint(
+                                "Explicit return type of an `async` method must be `Promise<T>`.",
+                            ),
+                    );
+                    (Some(self.types.error()), None)
+                } else {
+                    (Some(ty), None)
+                }
+            }
             Some(ReturnType::Predicate(pred)) => {
-                let target_ty = self.resolve_ast_type(&pred.ty);
-                let param_index = method.params.params.iter().position(|p| match &p.target {
-                    BindingTarget::Ident(id) => id.as_str() == pred.target.as_str(),
-                    _ => false,
-                });
-                let tp = param_index.map(|idx| TypePredicateTy {
-                    param_index: idx,
-                    target_ty,
-                });
-                (Some(self.types.bool()), tp)
+                if method.is_async {
+                    self.diagnostics.push(diagnostic::invalid_declaration(
+                        self.file_id,
+                        pred.span,
+                        "`async` method cannot declare a type predicate return type",
+                    ));
+                    (Some(self.types.error()), None)
+                } else {
+                    let target_ty = self.resolve_ast_type(&pred.ty);
+                    let param_index = method.params.params.iter().position(|p| match &p.target {
+                        BindingTarget::Ident(id) => id.as_str() == pred.target.as_str(),
+                        _ => false,
+                    });
+                    let tp = param_index.map(|idx| TypePredicateTy {
+                        param_index: idx,
+                        target_ty,
+                    });
+                    (Some(self.types.bool()), tp)
+                }
             }
             None => (None, None),
+        };
+
+        let inner_explicit_ret = if method.is_async {
+            explicit_ret.map(|t| {
+                if self.types.is_error(t) {
+                    t
+                } else {
+                    self.prelude
+                        .as_promise(self.types, t)
+                        .unwrap_or_else(|| self.types.error())
+                }
+            })
+        } else {
+            explicit_ret
         };
 
         self.state.current_scope = fn_scope;
@@ -5732,7 +5978,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             is_constructor: false,
         });
         self.state.owner_ctx = None;
-        self.state.ret_mode = match explicit_ret {
+        self.state.ret_mode = match inner_explicit_ret {
             Some(expected) => ReturnMode::Explicit {
                 expected,
                 disallow_value: false,
@@ -5742,6 +5988,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         self.state.loop_depth = 0;
         self.state.in_default_arg = false;
         self.state.is_async = method.is_async;
+        self.state.allow_top_level_await = false;
         self.state.defer_depth = 0;
         self.state.defer_loop_base = 0;
         self.state.defer_label_base = 0;
@@ -5752,9 +5999,21 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             (_, Some(exp)) => exp,
             (ReturnMode::Infer { inferred }, None) => {
                 let raw_ret = inferred.unwrap_or_else(|| self.types.void());
-                self.state.infer.resolve_shallow(self.types, raw_ret)
+                let resolved_inner = self.state.infer.resolve_shallow(self.types, raw_ret);
+                if method.is_async {
+                    self.prelude.promise_ty(self.types, resolved_inner)
+                } else {
+                    resolved_inner
+                }
             }
-            _ => self.types.void(),
+            _ => {
+                if method.is_async {
+                    let void_ty = self.types.void();
+                    self.prelude.promise_ty(self.types, void_ty)
+                } else {
+                    self.types.void()
+                }
+            }
         };
 
         self.state.current_scope = saved_scope;
@@ -5767,6 +6026,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         self.state.forbidden_default_params = saved_forbidden_params;
         self.state.closure_stack = saved_closures;
         self.state.is_async = saved_is_async;
+        self.state.allow_top_level_await = saved_allow_top_level_await;
         self.state.defer_depth = saved_defer_depth;
         self.state.defer_loop_base = saved_defer_loop_base;
         self.state.defer_label_base = saved_defer_label_base;
@@ -6370,6 +6630,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         let saved_in_default_arg = self.state.in_default_arg;
         let saved_forbidden_params = std::mem::take(&mut self.state.forbidden_default_params);
         let saved_is_async = self.state.is_async;
+        let saved_allow_top_level_await = self.state.allow_top_level_await;
         let saved_defer_depth = self.state.defer_depth;
         let saved_defer_loop_base = self.state.defer_loop_base;
         let saved_defer_label_base = self.state.defer_label_base;
@@ -6587,34 +6848,85 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         }
 
         let (explicit_ret, type_predicate) = match &arrow.return_type {
-            Some(ReturnType::Type(ty_node)) => (Some(self.resolve_ast_type(ty_node)), None),
+            Some(ReturnType::Type(ty_node)) => {
+                let ty = self.resolve_ast_type(ty_node);
+                if arrow.is_async
+                    && !self.types.is_error(ty)
+                    && self.prelude.as_promise(self.types, ty).is_none()
+                {
+                    let found = self.types.format_ty(ty, self.symbols);
+                    self.diagnostics.push(
+                        diagnostic::type_mismatch(
+                            self.file_id,
+                            ty_node.span,
+                            "Promise<T>",
+                            &found,
+                        )
+                        .with_hint("Explicit return type of an `async` arrow function must be `Promise<T>`."),
+                    );
+                    (Some(self.types.error()), None)
+                } else {
+                    (Some(ty), None)
+                }
+            }
             Some(ReturnType::Predicate(pred)) => {
-                let target_ty = self.resolve_ast_type(&pred.ty);
-                let param_index = arrow.params.params.iter().position(|p| match &p.target {
-                    BindingTarget::Ident(id) => id.as_str() == pred.target.as_str(),
-                    _ => false,
-                });
-                let tp = param_index.map(|idx| TypePredicateTy {
-                    param_index: idx,
-                    target_ty,
-                });
-                (Some(self.types.bool()), tp)
+                if arrow.is_async {
+                    self.diagnostics.push(diagnostic::invalid_declaration(
+                        self.file_id,
+                        pred.span,
+                        "`async` arrow function cannot declare a type predicate return type",
+                    ));
+                    (Some(self.types.error()), None)
+                } else {
+                    let target_ty = self.resolve_ast_type(&pred.ty);
+                    let param_index = arrow.params.params.iter().position(|p| match &p.target {
+                        BindingTarget::Ident(id) => id.as_str() == pred.target.as_str(),
+                        _ => false,
+                    });
+                    let tp = param_index.map(|idx| TypePredicateTy {
+                        param_index: idx,
+                        target_ty,
+                    });
+                    (Some(self.types.bool()), tp)
+                }
             }
             None => (None, None),
+        };
+
+        let inner_explicit_ret = if arrow.is_async {
+            explicit_ret.map(|t| {
+                if self.types.is_error(t) {
+                    t
+                } else {
+                    self.prelude
+                        .as_promise(self.types, t)
+                        .unwrap_or_else(|| self.types.error())
+                }
+            })
+        } else {
+            explicit_ret
+        };
+        let expected_inner_ret = if arrow.is_async {
+            expected_fn
+                .as_ref()
+                .and_then(|f| self.prelude.as_promise(self.types, f.ret))
+        } else {
+            expected_fn.as_ref().map(|f| f.ret)
         };
 
         self.state.current_scope = arrow_scope;
         self.state.loop_depth = 0;
         self.state.in_default_arg = false;
         self.state.is_async = arrow.is_async;
+        self.state.allow_top_level_await = false;
         self.state.defer_depth = 0;
         self.state.defer_loop_base = 0;
         self.state.defer_label_base = 0;
 
         let ret_ty = match &arrow.body {
             ArrowBody::Expr(body_expr) => {
-                let target_ret = explicit_ret.or_else(|| expected_fn.as_ref().map(|f| f.ret));
-                match target_ret {
+                let target_ret = inner_explicit_ret.or(expected_inner_ret);
+                let inner_ret = match target_ret {
                     Some(t) if t == self.types.void() => {
                         let body_ty = self.synth_expr(body_expr);
                         let body_res = self.state.infer.resolve_shallow(self.types, body_ty);
@@ -6639,29 +6951,28 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                     }
                     Some(t) if !self.types.is_error(t) => {
                         let checked = self.check_expr(body_expr, t);
-                        explicit_ret
+                        inner_explicit_ret
                             .unwrap_or_else(|| self.state.infer.resolve_deep(self.types, checked))
                     }
                     _ => {
                         let body_ty = self.synth_expr(body_expr);
-                        explicit_ret
+                        inner_explicit_ret
                             .unwrap_or_else(|| self.state.infer.resolve_deep(self.types, body_ty))
                     }
+                };
+                if let Some(exp) = explicit_ret {
+                    exp
+                } else if arrow.is_async {
+                    self.prelude.promise_ty(self.types, inner_ret)
+                } else {
+                    inner_ret
                 }
             }
             ArrowBody::Block(block) => {
-                let concrete_expected_ret = explicit_ret.or_else(|| {
-                    expected_fn.as_ref().and_then(|f| {
-                        if !self.types.is_error(f.ret)
-                            && !self
-                                .state
-                                .infer
-                                .contains_unresolved_type_var(self.types, f.ret)
-                        {
-                            Some(f.ret)
-                        } else {
-                            None
-                        }
+                let concrete_expected_ret = inner_explicit_ret.or_else(|| {
+                    expected_inner_ret.filter(|&r| {
+                        !self.types.is_error(r)
+                            && !self.state.infer.contains_unresolved_type_var(self.types, r)
                     })
                 });
                 self.state.ret_mode = match concrete_expected_ret {
@@ -6674,12 +6985,30 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 self.check_block_stmts(block, false);
                 match (&self.state.ret_mode, explicit_ret, concrete_expected_ret) {
                     (_, Some(exp), _) => exp,
-                    (_, None, Some(exp)) => exp,
+                    (_, None, Some(inner_exp)) => {
+                        if arrow.is_async {
+                            self.prelude.promise_ty(self.types, inner_exp)
+                        } else {
+                            inner_exp
+                        }
+                    }
                     (ReturnMode::Infer { inferred }, None, None) => {
                         let raw_ret = inferred.unwrap_or_else(|| self.types.void());
-                        self.state.infer.resolve_deep(self.types, raw_ret)
+                        let inner_ret = self.state.infer.resolve_deep(self.types, raw_ret);
+                        if arrow.is_async {
+                            self.prelude.promise_ty(self.types, inner_ret)
+                        } else {
+                            inner_ret
+                        }
                     }
-                    _ => self.types.void(),
+                    _ => {
+                        if arrow.is_async {
+                            let void_ty = self.types.void();
+                            self.prelude.promise_ty(self.types, void_ty)
+                        } else {
+                            self.types.void()
+                        }
+                    }
                 }
             }
         };
@@ -6710,6 +7039,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         self.state.in_default_arg = saved_in_default_arg;
         self.state.forbidden_default_params = saved_forbidden_params;
         self.state.is_async = saved_is_async;
+        self.state.allow_top_level_await = saved_allow_top_level_await;
         self.state.defer_depth = saved_defer_depth;
         self.state.defer_loop_base = saved_defer_loop_base;
         self.state.defer_label_base = saved_defer_label_base;
