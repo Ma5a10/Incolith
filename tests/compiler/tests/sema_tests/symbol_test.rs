@@ -4,9 +4,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use kyanos_ast::{AccessorKind, Span};
-use kyanos_diag::FileId;
-use kyanos_sema::{
+use incolith_ast::{AccessorKind, Span};
+use incolith_diag::FileId;
+use incolith_sema::{
     BindingKind, ModuleId, ScopeKind, SemanticModel, Symbol, SymbolId, SymbolKind, SymbolTable,
     Visibility,
 };
@@ -84,7 +84,7 @@ fn test_lexical_shadowing_and_same_scope_duplicate_rejection() {
 #[test]
 fn test_scope_shadowing_accessors_and_private_members() {
     let mut model = SemanticModel::new();
-    let mod_id = model.add_module(FileId::new(0), "scope_test.ky");
+    let mod_id = model.add_module(FileId::new(0), "scope_test.inh");
     let mod_scope = model.module(mod_id).unwrap().root_scope;
 
     // Prelude `panic` is visible from module scope and can be shadowed in an inner block

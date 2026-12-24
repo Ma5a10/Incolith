@@ -1,11 +1,11 @@
-# Kyanos 言語設計仕様書 (Language Design Document)
+# Incolith 言語設計仕様書 (Language Design Document)
 
 ## 1. 概要 (Overview)
 
 | 項目               | 内容                                                                                     |
 | :----------------- | :--------------------------------------------------------------------------------------- |
-| **言語名**         | Kyanos (キュアノス)                                                                      |
-| **リポジトリ名**   | `kyanos-lang`                                                                            |
+| **言語名**         | Incolith (インコリス)                                                                      |
+| **リポジトリ名**   | `incolith-lang`                                                                            |
 | **主要ターゲット** | システムズプログラミング、CLIツール、ゲームエンジン・組み込み、高スループットサーバー    |
 | **コンパイラ方式** | AOTコンパイラ (LLVM IR 直接生成によるネイティブバイナリ出力)                             |
 | **型システム**     | ハイブリッド方式 (公称型 class/struct + 構造的 interface) ＋ 静的型推論                  |
@@ -612,13 +612,13 @@ console.log(`Modified: ${val}`) // 100
 
 ### 5.5 モジュールシステム (Module System: ES Modulesスタイル)
 
-* **ファイル＝モジュール**: 各 `.ky` ファイルが独立したスコープ（モジュール境界）を持つ。
+* **ファイル＝モジュール**: 各 `.inh` ファイルが独立したスコープ（モジュール境界）を持つ。
 * **`namespace` の完全排除**: TypeScriptの `namespace` キーワードはサポートせず、構文と名前空間解決をシンプルに保つ。
 * **`export` による公開**: 他ファイルから利用したい型（`class`, `struct`, `interface`）や関数・定数に `export` を付与。
 * **`import` による参照**: 相対パスやモジュール名指定で必要なシンボルのみをインポート。
 
 ```typescript
-// math.ky
+// math.inh
 export const PI: double = 3.1415926535;
 
 export function add(a: int, b: int): int {
@@ -637,7 +637,7 @@ function internalHelper() {
 ```
 
 ```typescript
-// main.ky
+// main.inh
 import { PI, add, Point } from "./math";
 
 function main(): int {
@@ -819,7 +819,7 @@ sum(sub1);
 sum(fixedArr.slice(2)); // 引数で直接 slice() しても安全に受け渡し可能
 
 // 4. 部分文字列の取得と文字アクセス (文字単位・新しい string を生成)
-let text = "Hello, Kyanos!";
+let text = "Hello, Incolith!";
 let greeting: string = text.substring(0, 5); // "Hello" (文字単位で新しい string を生成)
 let ch: char = text[0];                 // 'H' (O(1) アクセス)
 ```
@@ -940,10 +940,10 @@ async function main() {
 
 ```mermaid
 flowchart TD
-    Src["Source Code (*.ky)"] --> Lexer["Lexer (字句解析)"]
+    Src["Source Code (*.inh)"] --> Lexer["Lexer (字句解析)"]
     Lexer -->|"トークン列 (Tokens)"| Parser["Parser (構文解析)"]
     Parser -->|"抽象構文木 (AST)"| TypeCheck["Type Checker & Semantic Analysis<br/>(型推論・インターフェース適合検査)"]
-    TypeCheck --> IRGen["Kyanos HIR / MIR<br/>(ORC ライフタイム解析・デストラクタ挿入)"]
+    TypeCheck --> IRGen["Incolith HIR / MIR<br/>(ORC ライフタイム解析・デストラクタ挿入)"]
     IRGen --> LLVMGen["LLVM IR Generator<br/>(.ll / .bc 生成)"]
     LLVMGen --> Clang["LLVM Backend / Clang Linker<br/>(機械語最適化・リンク)"]
     Clang --> Out["Executable Binary (*.exe / ELF)"]

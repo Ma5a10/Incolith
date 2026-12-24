@@ -4,9 +4,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use kyanos_diag::{FileId, Severity};
-use kyanos_parse::parse;
-use kyanos_sema::{analyze, Resolution, SemaErrorCode, SemaOutput, SymbolId, Ty};
+use incolith_diag::{FileId, Severity};
+use incolith_parse::parse;
+use incolith_sema::{analyze, Resolution, SemaErrorCode, SemaOutput, SymbolId, Ty};
 
 /// Parses `src` and executes semantic analysis on the resulting AST.
 fn run_sema(src: &str) -> SemaOutput {
@@ -178,7 +178,7 @@ function testState(s: State): int {
     let entry = ok_out.model.entry_module().expect("entry module");
     let has_none_variant = (0..entry.node_types().len()).any(|idx| {
         matches!(
-            entry.resolution(kyanos_ast::NodeId::new(idx as u32)),
+            entry.resolution(incolith_ast::NodeId::new(idx as u32)),
             Some(Resolution::EnumVariant(sym)) if ok_out.model.symbols.get(sym).name == "None"
         )
     });

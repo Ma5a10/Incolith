@@ -7,9 +7,9 @@
 //! Tests for foundational data-oriented types (`readonly T[]`, `ReadonlyMap`, `Span<T>`,
 //! `ReadonlySpan<T>`, and strict addressable `&expr` lvalue / invariance rules).
 
-use kyanos_diag::{FileId, Severity};
-use kyanos_parse::parse;
-use kyanos_sema::{analyze, SemaErrorCode, SemaOutput, Ty};
+use incolith_diag::{FileId, Severity};
+use incolith_parse::parse;
+use incolith_sema::{analyze, SemaErrorCode, SemaOutput, Ty};
 
 /// Parses `src` and executes semantic analysis on the resulting AST.
 fn run_sema(src: &str) -> SemaOutput {

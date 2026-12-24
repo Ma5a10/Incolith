@@ -4,9 +4,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use kyanos_diag::{FileId, Severity};
-use kyanos_parse::parse;
-use kyanos_sema::{analyze, PrimitiveTy, Resolution, SemaErrorCode, SemaOutput, Ty};
+use incolith_diag::{FileId, Severity};
+use incolith_parse::parse;
+use incolith_sema::{analyze, PrimitiveTy, Resolution, SemaErrorCode, SemaOutput, Ty};
 
 /// Parses `src` and runs semantic analysis on the resulting AST.
 fn run_sema(src: &str) -> SemaOutput {
@@ -59,9 +59,9 @@ fn assert_clean(out: &SemaOutput) {
 }
 
 /// Looks up a symbol by name anywhere in `SymbolTable` (including local/block scopes).
-fn lookup_any_symbol_ty(out: &SemaOutput, name: &str) -> kyanos_sema::TyId {
+fn lookup_any_symbol_ty(out: &SemaOutput, name: &str) -> incolith_sema::TyId {
     for scope_id in 0..out.model.symbols.scope_count() {
-        let sid = kyanos_sema::ScopeId::new(scope_id as u32);
+        let sid = incolith_sema::ScopeId::new(scope_id as u32);
         if let Some(sym_id) = out.model.symbols.lookup_local(sid, name) {
             return out
                 .model
@@ -318,8 +318,8 @@ function main(): double {
     let mut has_anon_method = false;
     let parsed = parse(ok_src);
     fn walk_expr_resolutions(
-        entry: &kyanos_sema::ModuleSema,
-        expr: &kyanos_ast::Expr,
+        entry: &incolith_sema::ModuleSema,
+        expr: &incolith_ast::Expr,
         has_field: &mut bool,
         has_method: &mut bool,
     ) {
@@ -329,39 +329,39 @@ function main(): double {
             _ => {}
         }
         match &expr.kind {
-            kyanos_ast::ExprKind::Member { target, .. } => {
+            incolith_ast::ExprKind::Member { target, .. } => {
                 walk_expr_resolutions(entry, target, has_field, has_method);
             }
-            kyanos_ast::ExprKind::Call { callee, args, .. } => {
+            incolith_ast::ExprKind::Call { callee, args, .. } => {
                 walk_expr_resolutions(entry, callee, has_field, has_method);
                 for a in args {
                     walk_expr_resolutions(entry, &a.expr, has_field, has_method);
                 }
             }
-            kyanos_ast::ExprKind::Binary { left, right, .. } => {
+            incolith_ast::ExprKind::Binary { left, right, .. } => {
                 walk_expr_resolutions(entry, left, has_field, has_method);
                 walk_expr_resolutions(entry, right, has_field, has_method);
             }
-            kyanos_ast::ExprKind::Assign { target, value, .. } => {
+            incolith_ast::ExprKind::Assign { target, value, .. } => {
                 walk_expr_resolutions(entry, target, has_field, has_method);
                 walk_expr_resolutions(entry, value, has_field, has_method);
             }
-            kyanos_ast::ExprKind::UnaryPrefix { target, .. }
-            | kyanos_ast::ExprKind::UnaryPostfix { target, .. }
-            | kyanos_ast::ExprKind::Cast { expr: target, .. }
-            | kyanos_ast::ExprKind::Parenthesized(target) => {
+            incolith_ast::ExprKind::UnaryPrefix { target, .. }
+            | incolith_ast::ExprKind::UnaryPostfix { target, .. }
+            | incolith_ast::ExprKind::Cast { expr: target, .. }
+            | incolith_ast::ExprKind::Parenthesized(target) => {
                 walk_expr_resolutions(entry, target, has_field, has_method);
             }
             _ => {}
         }
     }
     for elem in &parsed.program.elements {
-        if let kyanos_ast::SourceElement::Decl(d) = elem {
-            if let kyanos_ast::DeclKind::Function(f) = &d.kind {
+        if let incolith_ast::SourceElement::Decl(d) = elem {
+            if let incolith_ast::DeclKind::Function(f) = &d.kind {
                 if let Some(body) = &f.body {
                     for s in &body.statements {
                         match &s.kind {
-                            kyanos_ast::StmtKind::Variable(vs) => {
+                            incolith_ast::StmtKind::Variable(vs) => {
                                 for vd in &vs.declarations {
                                     if let Some(init) = &vd.init {
                                         walk_expr_resolutions(
@@ -373,7 +373,7 @@ function main(): double {
                                     }
                                 }
                             }
-                            kyanos_ast::StmtKind::Return(r) => {
+                            incolith_ast::StmtKind::Return(r) => {
                                 if let Some(v) = &r.value {
                                     walk_expr_resolutions(
                                         entry,
@@ -383,7 +383,7 @@ function main(): double {
                                     );
                                 }
                             }
-                            kyanos_ast::StmtKind::Expr(e) => {
+                            incolith_ast::StmtKind::Expr(e) => {
                                 walk_expr_resolutions(
                                     entry,
                                     e,

@@ -4,9 +4,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use kyanos_ast::{NodeId, Span};
-use kyanos_diag::FileId;
-use kyanos_sema::{
+use incolith_ast::{NodeId, Span};
+use incolith_diag::FileId;
+use incolith_sema::{
     CaptureInfo, CaptureMode, CaptureTarget, ModuleId, PrimitiveTy, Resolution, SemanticModel,
     SymbolId,
 };
@@ -14,8 +14,8 @@ use kyanos_sema::{
 #[test]
 fn test_per_module_side_tables_isolate_node_ids_and_spans() {
     let mut model = SemanticModel::new();
-    let m0 = model.add_module(FileId::new(0), "a.ky");
-    let m1 = model.add_module(FileId::new(1), "b.ky");
+    let m0 = model.add_module(FileId::new(0), "a.inh");
+    let m1 = model.add_module(FileId::new(1), "b.inh");
 
     assert_eq!(m0, ModuleId::new(0));
     assert_eq!(m1, ModuleId::new(1));
@@ -72,7 +72,7 @@ fn test_per_module_side_tables_isolate_node_ids_and_spans() {
 #[test]
 fn test_mutating_methods_generic_instantiations_and_captures() {
     let mut model = SemanticModel::new();
-    let m0 = model.add_module(FileId::new(0), "main.ky");
+    let m0 = model.add_module(FileId::new(0), "main.inh");
     let n5 = NodeId::new(5);
     let n6 = NodeId::new(6);
     let int_ty = model.types.i32();

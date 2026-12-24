@@ -4,14 +4,14 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use kyanos_ast::Span;
-use kyanos_diag::{Severity, SourceMap};
-use kyanos_sema::{diagnostic, SemaErrorCode};
+use incolith_ast::Span;
+use incolith_diag::{Severity, SourceMap};
+use incolith_sema::{diagnostic, SemaErrorCode};
 
 #[test]
 fn test_diagnostic_codes_and_rendering() {
     let mut sources = SourceMap::new();
-    let fid = sources.add_file("diag.ky", "let a = unknown;\nlet a = 1;\n");
+    let fid = sources.add_file("diag.inh", "let a = unknown;\nlet a = 1;\n");
 
     let undef = diagnostic::undefined_symbol(fid, Span::new(8, 15), "unknown");
     let undef_ty = diagnostic::undefined_type(fid, Span::new(8, 15), "Foo");

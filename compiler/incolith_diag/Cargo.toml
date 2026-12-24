@@ -1,0 +1,9 @@
+[package]
+name = "incolith_diag"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+incolith_ast = { workspace = true }

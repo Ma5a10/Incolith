@@ -4,11 +4,11 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Smoke and thread-safety tests for `kyanos_codegen_llvm` IR emission and JIT execution.
+//! Smoke and thread-safety tests for `incolith_codegen_llvm` IR emission and JIT execution.
 
 use std::thread;
 
-use kyanos_codegen_llvm::{init_native_target, CodeGenerator, CodegenErrorCode};
+use incolith_codegen_llvm::{init_native_target, CodeGenerator, CodegenErrorCode};
 
 /// Verifies that `inkwell` can construct, verify, and print a minimal LLVM IR module.
 #[test]

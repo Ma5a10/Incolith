@@ -4,9 +4,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use kyanos_diag::{FileId, Severity};
-use kyanos_parse::parse;
-use kyanos_sema::{analyze, SemaErrorCode, SemaOutput, SymbolKind, Ty};
+use incolith_diag::{FileId, Severity};
+use incolith_parse::parse;
+use incolith_sema::{analyze, SemaErrorCode, SemaOutput, SymbolKind, Ty};
 
 /// Parses `src` and executes semantic analysis on the resulting AST.
 fn run_sema(src: &str) -> SemaOutput {
@@ -565,7 +565,7 @@ function main(): int {
         Some(out.model.types.f64())
     );
     let _ = SymbolKind::Variable {
-        binding: kyanos_sema::BindingKind::Let,
+        binding: incolith_sema::BindingKind::Let,
         is_global: false,
     };
 }

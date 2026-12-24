@@ -6,7 +6,7 @@
 
 //! Tests for Phase 3 control flow, short-circuit logic, ternary expressions, and labeled jumps.
 
-use kyanos_codegen_llvm::{compile_and_verify, compile_to_ir, CodeGenerator, CodegenErrorCode};
+use incolith_codegen_llvm::{compile_and_verify, compile_to_ir, CodeGenerator, CodegenErrorCode};
 
 use crate::analyze_source;
 
@@ -52,10 +52,10 @@ function nested_if(a: int, b: int): int {
         .expect("if/else functions should verify cleanly");
     let classify_ir = ir_out
         .ir
-        .split("define i32 @__ky_f8_classify")
+        .split("define i32 @__ih_f8_classify")
         .nth(1)
         .and_then(|rest| rest.split("\n}").next())
-        .expect("IR should define `__ky_f8_classify`");
+        .expect("IR should define `__ih_f8_classify`");
     assert!(
         !classify_ir.contains("if_merge:"),
         "all-returning if/else in `classify` should omit `if_merge`:\n{classify_ir}"
@@ -64,7 +64,7 @@ function nested_if(a: int, b: int): int {
     let codegen = CodeGenerator::new();
     codegen
         .with_jit(&program, &sema_out.model, |jit| {
-            // SAFETY: Signatures match compiled Kyanos functions.
+            // SAFETY: Signatures match compiled Incolith functions.
             unsafe {
                 assert_eq!(jit.call_1::<i32, i32>("classify", -5)?, -1);
                 assert_eq!(jit.call_1::<i32, i32>("classify", 0)?, 0);
@@ -139,7 +139,7 @@ function never_cond(): int {
     let codegen = CodeGenerator::new();
     codegen
         .with_jit(&program, &sema_out.model, |jit| {
-            // SAFETY: Signatures match compiled Kyanos functions.
+            // SAFETY: Signatures match compiled Incolith functions.
             unsafe {
                 jit.run_module_init()?;
                 assert_eq!(jit.call_3::<bool, i32, i32, i32>("pick", true, 11, 22)?, 11);
@@ -231,7 +231,7 @@ function safe_or_never_rhs(): bool {
     let codegen = CodeGenerator::new();
     codegen
         .with_jit(&program, &sema_out.model, |jit| {
-            // SAFETY: Signatures match compiled Kyanos functions.
+            // SAFETY: Signatures match compiled Incolith functions.
             unsafe {
                 jit.run_module_init()?;
                 assert!(!jit.call_2::<bool, bool, bool>("and_op", false, false)?);
@@ -318,7 +318,7 @@ function test_or_assign(init: bool, rhs: bool): int {
     let codegen = CodeGenerator::new();
     codegen
         .with_jit(&program, &sema_out.model, |jit| {
-            // SAFETY: Signatures match compiled Kyanos functions.
+            // SAFETY: Signatures match compiled Incolith functions.
             unsafe {
                 jit.run_module_init()?;
 
@@ -436,7 +436,7 @@ function find_first_multiple(start: int, factor: int): int {
     let codegen = CodeGenerator::new();
     codegen
         .with_jit(&program, &sema_out.model, |jit| {
-            // SAFETY: Signatures match compiled Kyanos functions.
+            // SAFETY: Signatures match compiled Incolith functions.
             unsafe {
                 assert_eq!(jit.call_1::<i32, i32>("fib_rec", 10)?, 55);
                 assert_eq!(jit.call_1::<i32, i32>("fib_iter", 0)?, 0);
@@ -509,7 +509,7 @@ function do_infinite_return(target: int): int {
     let codegen = CodeGenerator::new();
     codegen
         .with_jit(&program, &sema_out.model, |jit| {
-            // SAFETY: Signatures match compiled Kyanos functions.
+            // SAFETY: Signatures match compiled Incolith functions.
             unsafe {
                 assert_eq!(jit.call_1::<i32, i32>("do_once_when_false", 0)?, 10);
                 // Odd numbers in 1..=6 are 1 + 3 + 5 = 9.
@@ -583,7 +583,7 @@ function for_infinite_return(limit: int): int {
     let codegen = CodeGenerator::new();
     codegen
         .with_jit(&program, &sema_out.model, |jit| {
-            // SAFETY: Signatures match compiled Kyanos functions.
+            // SAFETY: Signatures match compiled Incolith functions.
             unsafe {
                 assert_eq!(jit.call_1::<i32, i32>("sum_to", 10)?, 55);
                 // Odd numbers < 10: 1 + 3 + 5 + 7 + 9 = 25.
@@ -672,7 +672,7 @@ function labeled_non_loop_block_and_if(x: int): int {
     let codegen = CodeGenerator::new();
     codegen
         .with_jit(&program, &sema_out.model, |jit| {
-            // SAFETY: Signatures match compiled Kyanos functions.
+            // SAFETY: Signatures match compiled Incolith functions.
             unsafe {
                 // i=0: j=0,1 (+2) -> j=2 continue outer
                 // i=1: j=0 continue inner, j=1 (+1) -> j=2 continue outer
@@ -710,7 +710,7 @@ function labeled_non_loop_block_and_if(x: int): int {
         .expect("labeled control-flow JIT execution should succeed");
 }
 
-/// Verifies top-level control flow executes cleanly inside `__kyanos_module_init` before `main`.
+/// Verifies top-level control flow executes cleanly inside `__incolith_module_init` before `main`.
 #[test]
 fn test_top_level_control_flow_in_module_init() {
     let src = r#"
@@ -767,11 +767,11 @@ function bad(c: bool): int {
     }
 }
 "#;
-    let mut sources2 = kyanos_diag::SourceMap::new();
-    let fid2 = sources2.add_file("missing_ret.ky", missing_ret_src);
-    let parsed2 = kyanos_parse::parse(missing_ret_src);
+    let mut sources2 = incolith_diag::SourceMap::new();
+    let fid2 = sources2.add_file("missing_ret.inh", missing_ret_src);
+    let parsed2 = incolith_parse::parse(missing_ret_src);
     assert!(!parsed2.has_errors());
-    let sema2 = kyanos_sema::analyze(&parsed2.program, fid2);
+    let sema2 = incolith_sema::analyze(&parsed2.program, fid2);
     assert!(
         sema2
             .diagnostics()

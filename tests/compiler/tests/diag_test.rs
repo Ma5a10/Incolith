@@ -4,14 +4,14 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use kyanos_ast::Span;
-use kyanos_diag::{
+use incolith_ast::Span;
+use incolith_diag::{
     render_diagnostics, resolve_diagnostic, resolve_diagnostics, ColorMode, Diagnostic,
     DiagnosticBag, FileId, LineCol, LineColSpan, RenderConfig, Severity, SourceMap, Utf16Position,
     Utf16Range,
 };
-use kyanos_lexer::{LexError, Lexer, TokenKind, LEX_ERROR_CODE};
-use kyanos_parse::{parse, ParseError, ParseErrorKind};
+use incolith_lexer::{LexError, Lexer, TokenKind, LEX_ERROR_CODE};
+use incolith_parse::{parse, ParseError, ParseErrorKind};
 
 #[test]
 fn test_lexer_error_bridge_and_render() {
@@ -26,7 +26,7 @@ fn test_lexer_error_bridge_and_render() {
 
     for (idx, (src, expected_fragment)) in cases.iter().enumerate() {
         let mut sources = SourceMap::new();
-        let file_id = sources.add_file(format!("lex_{}.ky", idx), *src);
+        let file_id = sources.add_file(format!("lex_{}.inh", idx), *src);
         let mut lexer = Lexer::new(src);
 
         let mut err: Option<LexError> = None;
@@ -56,7 +56,7 @@ fn test_lexer_error_bridge_and_render() {
 
         let rendered = diag.render(&sources);
         assert!(rendered.contains("error[E0001]: Lexical error:"));
-        assert!(rendered.contains(&format!(" --> lex_{}.ky:", idx)));
+        assert!(rendered.contains(&format!(" --> lex_{}.inh:", idx)));
 
         let resolved = resolve_diagnostic(&diag, &sources);
         assert_eq!(resolved.lsp_severity, 1);
@@ -93,7 +93,7 @@ fn test_parser_error_codes_and_hint_bridge() {
     // 3. ExpectedEos (E0103) preserves its hint
     let mut sources = SourceMap::new();
     let src_eos = "let a = 1 let b = 2;";
-    let fid_eos = sources.add_file("eos.ky", src_eos);
+    let fid_eos = sources.add_file("eos.inh", src_eos);
     let out_eos = parse(src_eos);
     let diags_eos = out_eos.to_diagnostics(fid_eos);
     let eos_diag = diags_eos
@@ -142,8 +142,8 @@ fn test_parse_output_bag_sort_dedup_and_render() {
     let mut sources = SourceMap::new();
     let src_b = "const b: int;\n";
     let src_a = "let x = @;\nlet a = 1 let b = 2;\n";
-    let fid_a = sources.add_file("a.ky", src_a);
-    let fid_b = sources.add_file("b.ky", src_b);
+    let fid_a = sources.add_file("a.inh", src_a);
+    let fid_b = sources.add_file("b.inh", src_b);
 
     let out_b = parse(src_b);
     let out_a = parse(src_a);
@@ -169,8 +169,8 @@ fn test_parse_output_bag_sort_dedup_and_render() {
         &sources,
         &RenderConfig::new().with_color(ColorMode::Never),
     );
-    assert!(rendered.contains("--> a.ky:1:9"));
-    assert!(rendered.contains("--> b.ky:"));
+    assert!(rendered.contains("--> a.inh:1:9"));
+    assert!(rendered.contains("--> b.inh:"));
 
     let resolved = resolve_diagnostics(diags, &sources);
     assert_eq!(resolved.len(), diags.len());
@@ -181,7 +181,7 @@ fn test_multibyte_japanese_source_alignment_and_utf16_coords() {
     let mut sources = SourceMap::new();
     // Comment + Japanese string literal + syntax error on the same line
     let src = "// 日本語コメント 🦀\nlet msg = \"こんにちは\" let next = 1;\n";
-    let fid = sources.add_file("japanese.ky", src);
+    let fid = sources.add_file("japanese.inh", src);
     let out = parse(src);
     let diags = out.to_diagnostics(fid);
 
@@ -282,7 +282,7 @@ fn test_bag_sort_and_dedup() {
 #[test]
 fn test_empty_source() {
     let mut map = SourceMap::new();
-    let fid = map.add_file("empty.ky", "");
+    let fid = map.add_file("empty.inh", "");
     let file = map.get(fid).expect("file should exist");
 
     assert_eq!(file.line_count(), 1);
@@ -297,7 +297,7 @@ fn test_all_five_line_terminators() {
     // \n, \r\n, \r, U+2028 (LS), U+2029 (PS)
     let src = "line1\nline2\r\nline3\rline4\u{2028}line5\u{2029}line6";
     let mut map = SourceMap::new();
-    let fid = map.add_file("lines.ky", src);
+    let fid = map.add_file("lines.inh", src);
     let file = map.get(fid).expect("file should exist");
 
     assert_eq!(file.line_count(), 6);
@@ -323,7 +323,7 @@ fn test_multibyte_and_surrogate_pair_columns() {
     // "🦀" (U+1F980) is 4 bytes / 1 char / 2 UTF-16 code units.
     let src = "let a = \"あ🦀x\"";
     let mut map = SourceMap::new();
-    let fid = map.add_file("unicode.ky", src);
+    let fid = map.add_file("unicode.inh", src);
     let file = map.get(fid).expect("file should exist");
 
     let crab_offset = src.find('🦀').unwrap();
@@ -346,7 +346,7 @@ fn test_multibyte_and_surrogate_pair_columns() {
 #[test]
 fn test_out_of_bounds_and_dummy_file_id() {
     let mut map = SourceMap::new();
-    let fid = map.add_file("test.ky", "let x = 1");
+    let fid = map.add_file("test.inh", "let x = 1");
 
     assert!(map.get(FileId::DUMMY).is_none());
     assert!(FileId::DUMMY.is_dummy());
@@ -371,7 +371,7 @@ fn test_out_of_bounds_and_dummy_file_id() {
 fn test_single_line_render_plain() {
     let mut sources = SourceMap::new();
     let src = "let x: int = \"hello\";\n";
-    let fid = sources.add_file("main.ky", src);
+    let fid = sources.add_file("main.inh", src);
     let span = Span::new(13, 20);
 
     let diag = Diagnostic::error("mismatched types")
@@ -382,7 +382,7 @@ fn test_single_line_render_plain() {
     let rendered = diag.render(&sources);
     let expected = concat!(
         "error[E3001]: mismatched types\n",
-        " --> main.ky:1:14\n",
+        " --> main.inh:1:14\n",
         "  |\n",
         "1 | let x: int = \"hello\";\n",
         "  |              ^^^^^^^ expected `int`, found `string`\n",
@@ -395,7 +395,7 @@ fn test_single_line_render_plain() {
 fn test_same_line_multiple_labels() {
     let mut sources = SourceMap::new();
     let src = "let sum = a + b;\n";
-    let fid = sources.add_file("calc.ky", src);
+    let fid = sources.add_file("calc.inh", src);
 
     let a_pos = src.find('a').unwrap();
     let b_pos = src.find('b').unwrap();
@@ -408,7 +408,7 @@ fn test_same_line_multiple_labels() {
     let rendered = diag.render(&sources);
     let expected = concat!(
         "error[E3010]: cannot add `string` and `int`\n",
-        " --> calc.ky:1:15\n",
+        " --> calc.inh:1:15\n",
         "  |\n",
         "1 | let sum = a + b;\n",
         "  |           -   ^ incompatible operand\n",
@@ -420,7 +420,7 @@ fn test_same_line_multiple_labels() {
 fn test_overlapping_labels_split_lines() {
     let mut sources = SourceMap::new();
     let src = "let value = foo(bar);\n";
-    let fid = sources.add_file("call.ky", src);
+    let fid = sources.add_file("call.inh", src);
 
     let foo_start = src.find("foo").unwrap();
     let bar_start = src.find("bar").unwrap();
@@ -438,7 +438,7 @@ fn test_overlapping_labels_split_lines() {
 fn test_disjoint_lines_gap_ellipsis() {
     let mut sources = SourceMap::new();
     let src = "let x = 1;\nlet y = 2;\nlet z = 3;\nlet x = 4;\n";
-    let fid = sources.add_file("dup.ky", src);
+    let fid = sources.add_file("dup.inh", src);
 
     let first_x = src.find('x').unwrap();
     let second_x = src.rfind('x').unwrap();
@@ -451,7 +451,7 @@ fn test_disjoint_lines_gap_ellipsis() {
     let rendered = diag.render(&sources);
     let expected = concat!(
         "error[E1001]: duplicate definition of `x`\n",
-        " --> dup.ky:4:5\n",
+        " --> dup.inh:4:5\n",
         "  |\n",
         "1 | let x = 1;\n",
         "  |     - first defined here\n",
@@ -466,7 +466,7 @@ fn test_disjoint_lines_gap_ellipsis() {
 fn test_multiline_span_and_long_elision() {
     let mut sources = SourceMap::new();
     let src = "function f() {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n    let d = 4;\n    let e = 5;\n    let g = 6;\n    return a;\n}\n";
-    let fid = sources.add_file("ml.ky", src);
+    let fid = sources.add_file("ml.inh", src);
 
     let start = src.find("function").unwrap();
     let end = src.rfind('}').unwrap() + 1;
@@ -489,8 +489,8 @@ fn test_multiline_span_and_long_elision() {
 #[test]
 fn test_cross_file_labels() {
     let mut sources = SourceMap::new();
-    let f_def = sources.add_file("defs.ky", "struct Point { x: int }\n");
-    let f_use = sources.add_file("main.ky", "let p = Point { x: \"bad\" };\n");
+    let f_def = sources.add_file("defs.inh", "struct Point { x: int }\n");
+    let f_use = sources.add_file("main.inh", "let p = Point { x: \"bad\" };\n");
 
     let bad_start = "let p = Point { x: ".len();
     let diag = Diagnostic::error("field type mismatch")
@@ -498,15 +498,15 @@ fn test_cross_file_labels() {
         .with_secondary_label(f_def, Span::new(15, 21), "field `x` defined here");
 
     let rendered = diag.render(&sources);
-    assert!(rendered.contains(" --> main.ky:1:20\n"));
-    assert!(rendered.contains(" ::: defs.ky:1:16\n"));
+    assert!(rendered.contains(" --> main.inh:1:20\n"));
+    assert!(rendered.contains(" ::: defs.inh:1:16\n"));
 }
 
 #[test]
 fn test_tabs_and_fullwidth_japanese_alignment() {
     let mut sources = SourceMap::new();
     let src = "\tlet s = \"あいう\" + err;\n";
-    let fid = sources.add_file("jp.ky", src);
+    let fid = sources.add_file("jp.inh", src);
     let err_pos = src.find("err").unwrap();
 
     let diag = Diagnostic::error("unknown identifier").with_primary_label(
@@ -525,7 +525,7 @@ fn test_tabs_and_fullwidth_japanese_alignment() {
 fn test_eof_empty_span_and_color_mode() {
     let mut sources = SourceMap::new();
     let src = "let x = 1";
-    let fid = sources.add_file("eof.ky", src);
+    let fid = sources.add_file("eof.inh", src);
     let eof = src.len();
 
     let diag = Diagnostic::error("unexpected end of file")
@@ -546,7 +546,7 @@ fn test_eof_empty_span_and_color_mode() {
 fn test_resolve_diagnostic_for_lsp_mcp() {
     let mut sources = SourceMap::new();
     let src = "let 🦀 = 1;\n";
-    let fid = sources.add_file("lsp.ky", src);
+    let fid = sources.add_file("lsp.inh", src);
     let crab_start = src.find('🦀').unwrap();
     let crab_end = crab_start + '🦀'.len_utf8();
 
@@ -560,7 +560,7 @@ fn test_resolve_diagnostic_for_lsp_mcp() {
     assert_eq!(resolved.code, Some("W0001"));
     assert_eq!(resolved.labels.len(), 1);
     let lbl = &resolved.labels[0];
-    assert_eq!(lbl.file_name.as_deref(), Some("lsp.ky"));
+    assert_eq!(lbl.file_name.as_deref(), Some("lsp.inh"));
     assert_eq!(
         lbl.utf16_range,
         Some(Utf16Range::new(

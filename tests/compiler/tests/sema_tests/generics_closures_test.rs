@@ -7,12 +7,12 @@
 //! Integration tests for Phase 4 Stage 3: generics, type constraints, generic enum inference,
 //! two-phase higher-order inference, arrow functions, closure captures, and Prelude Tier 1 completion.
 
-use kyanos_ast::{DeclKind, ExprKind, SourceElement, StmtKind};
-use kyanos_diag::{FileId, Severity};
-use kyanos_parse::parse;
-use kyanos_sema::{analyze, CaptureMode, CaptureTarget, SemaErrorCode, SemaOutput, SymbolKind, Ty};
+use incolith_ast::{DeclKind, ExprKind, SourceElement, StmtKind};
+use incolith_diag::{FileId, Severity};
+use incolith_parse::parse;
+use incolith_sema::{analyze, CaptureMode, CaptureTarget, SemaErrorCode, SemaOutput, SymbolKind, Ty};
 
-/// Parses `src` and runs `kyanos_sema::analyze` on the resulting program.
+/// Parses `src` and runs `incolith_sema::analyze` on the resulting program.
 fn run_sema(src: &str) -> SemaOutput {
     let parsed = parse(src);
     assert!(
@@ -67,14 +67,14 @@ fn assert_clean_and_complete(out: &SemaOutput, src: &str) {
 }
 
 /// Recursively collects all `ArrowFunction` AST node IDs in `src` in source order.
-fn collect_arrow_node_ids(src: &str) -> Vec<kyanos_ast::NodeId> {
-    fn visit_expr(e: &kyanos_ast::Expr, out: &mut Vec<kyanos_ast::NodeId>) {
+fn collect_arrow_node_ids(src: &str) -> Vec<incolith_ast::NodeId> {
+    fn visit_expr(e: &incolith_ast::Expr, out: &mut Vec<incolith_ast::NodeId>) {
         match &e.kind {
             ExprKind::ArrowFunction(a) => {
                 out.push(e.id);
                 match &a.body {
-                    kyanos_ast::ArrowBody::Expr(inner) => visit_expr(inner, out),
-                    kyanos_ast::ArrowBody::Block(b) => visit_block(b, out),
+                    incolith_ast::ArrowBody::Expr(inner) => visit_expr(inner, out),
+                    incolith_ast::ArrowBody::Block(b) => visit_block(b, out),
                 }
             }
             ExprKind::Parenthesized(inner) => visit_expr(inner, out),
@@ -103,13 +103,13 @@ fn collect_arrow_node_ids(src: &str) -> Vec<kyanos_ast::NodeId> {
         }
     }
 
-    fn visit_block(b: &kyanos_ast::Block, out: &mut Vec<kyanos_ast::NodeId>) {
+    fn visit_block(b: &incolith_ast::Block, out: &mut Vec<incolith_ast::NodeId>) {
         for s in &b.statements {
             visit_stmt(s, out);
         }
     }
 
-    fn visit_stmt(s: &kyanos_ast::Stmt, out: &mut Vec<kyanos_ast::NodeId>) {
+    fn visit_stmt(s: &incolith_ast::Stmt, out: &mut Vec<incolith_ast::NodeId>) {
         match &s.kind {
             StmtKind::Expr(e) => visit_expr(e, out),
             StmtKind::Return(r) => {
@@ -149,10 +149,10 @@ fn collect_arrow_node_ids(src: &str) -> Vec<kyanos_ast::NodeId> {
                 DeclKind::Class(c) => {
                     for m in &c.members {
                         match m {
-                            kyanos_ast::ClassMember::Method(method) => {
+                            incolith_ast::ClassMember::Method(method) => {
                                 visit_block(&method.body, &mut out);
                             }
-                            kyanos_ast::ClassMember::Constructor(ctor) => {
+                            incolith_ast::ClassMember::Constructor(ctor) => {
                                 visit_block(&ctor.body, &mut out);
                             }
                             _ => {}
@@ -161,7 +161,7 @@ fn collect_arrow_node_ids(src: &str) -> Vec<kyanos_ast::NodeId> {
                 }
                 DeclKind::Struct(s) => {
                     for m in &s.members {
-                        if let kyanos_ast::StructMember::Method(method) = m {
+                        if let incolith_ast::StructMember::Method(method) = m {
                             visit_block(&method.body, &mut out);
                         }
                     }

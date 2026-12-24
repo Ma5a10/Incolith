@@ -4,9 +4,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use kyanos_diag::{FileId, Severity};
-use kyanos_parse::parse;
-use kyanos_sema::{analyze, SemaErrorCode, SemaOutput, Ty};
+use incolith_diag::{FileId, Severity};
+use incolith_parse::parse;
+use incolith_sema::{analyze, SemaErrorCode, SemaOutput, Ty};
 
 /// Parses `src` and executes semantic analysis on the resulting AST.
 fn run_sema(src: &str) -> SemaOutput {
@@ -145,7 +145,7 @@ function logThenInt(): int {
     let root = entry.root_scope;
     let sum_sym = out.model.symbols.lookup(root, "sum").unwrap();
     let sum_scope = match out.model.symbols.get(sum_sym).kind {
-        kyanos_sema::SymbolKind::Function { body_scope, .. } => body_scope.unwrap(),
+        incolith_sema::SymbolKind::Function { body_scope, .. } => body_scope.unwrap(),
         _ => panic!("expected Function"),
     };
     let total_sym = out.model.symbols.lookup(sum_scope, "total").unwrap();
@@ -156,7 +156,7 @@ function logThenInt(): int {
 
     let log_fn = out.model.symbols.lookup(root, "logThenInt").unwrap();
     let log_scope = match out.model.symbols.get(log_fn).kind {
-        kyanos_sema::SymbolKind::Function { body_scope, .. } => body_scope.unwrap(),
+        incolith_sema::SymbolKind::Function { body_scope, .. } => body_scope.unwrap(),
         _ => panic!("expected Function"),
     };
     let x_sym = out.model.symbols.lookup(log_scope, "x").unwrap();
@@ -260,7 +260,7 @@ function ok(): int {
     let entry = ok_out.model.entry_module().unwrap();
     let ok_fn = ok_out.model.symbols.lookup(entry.root_scope, "ok").unwrap();
     let ok_scope = match ok_out.model.symbols.get(ok_fn).kind {
-        kyanos_sema::SymbolKind::Function { body_scope, .. } => body_scope.unwrap(),
+        incolith_sema::SymbolKind::Function { body_scope, .. } => body_scope.unwrap(),
         _ => panic!("expected Function"),
     };
     let x_sym = ok_out.model.symbols.lookup(ok_scope, "x").unwrap();
@@ -329,7 +329,7 @@ function test(): void {
     let entry = out.model.entry_module().unwrap();
     let test_fn = out.model.symbols.lookup(entry.root_scope, "test").unwrap();
     let test_scope = match out.model.symbols.get(test_fn).kind {
-        kyanos_sema::SymbolKind::Function { body_scope, .. } => body_scope.unwrap(),
+        incolith_sema::SymbolKind::Function { body_scope, .. } => body_scope.unwrap(),
         _ => panic!("expected Function"),
     };
     let nums_sym = out.model.symbols.lookup(test_scope, "nums").unwrap();

@@ -6,18 +6,18 @@
 
 //! Tests for LLVM type lowering, symbol mangling, `E6xxx` diagnostics, and Phase 1 compilation.
 
-use kyanos_ast::{NodeId, Span};
-use kyanos_codegen_llvm::mangle::{
+use incolith_ast::{NodeId, Span};
+use incolith_codegen_llvm::mangle::{
     mangle_function, mangle_global, mangle_struct_ctor, mangle_struct_method,
     mangle_struct_static_field, mangle_struct_static_method, mangle_struct_type, MAIN_FN,
     MODULE_INIT_DONE_GLOBAL, MODULE_INIT_FN,
 };
-use kyanos_codegen_llvm::{
+use incolith_codegen_llvm::{
     compile_and_verify, compile_to_ir, CodeGenerator, CodegenErrorCode, CodegenOptions,
     LoweredTypeKind,
 };
-use kyanos_diag::{render_diagnostic, ColorMode, FileId, RenderConfig};
-use kyanos_sema::{
+use incolith_diag::{render_diagnostic, ColorMode, FileId, RenderConfig};
+use incolith_sema::{
     FnParamTy, FunctionTy, InferVarId, ModuleId, PointerWidth, ScopeId, SemanticModel, Symbol,
     SymbolKind, Visibility,
 };
@@ -295,8 +295,8 @@ fn test_empty_program_and_type_alias_compile_to_valid_ir() {
         let (_sources, _fid, program, sema_out) = analyze_source(src);
         let output = compile_and_verify(&program, &sema_out.model)
             .expect("empty program / type alias should verify cleanly");
-        assert_eq!(output.module_name, "kyanos_module");
-        assert!(output.ir.contains("ModuleID = 'kyanos_module'"));
+        assert_eq!(output.module_name, "incolith_module");
+        assert!(output.ir.contains("ModuleID = 'incolith_module'"));
     }
 }
 
@@ -331,14 +331,14 @@ fn test_unsupported_top_level_constructs_emit_e6001_diagnostic() {
             "missing rendered E6001 header for {label}:\n{rendered}"
         );
         assert!(
-            rendered.contains("test.ky:1:"),
+            rendered.contains("test.inh:1:"),
             "missing source location in rendered diagnostic for {label}:\n{rendered}"
         );
     }
 
     // Ensure `NodeId` and `Span` bounds remain sound on empty semantic models without entry modules.
     let empty_model = SemanticModel::new();
-    let empty_prog = kyanos_ast::Program::empty(Span::DUMMY);
+    let empty_prog = incolith_ast::Program::empty(Span::DUMMY);
     let _ = NodeId::DUMMY;
     let err = compile_to_ir(&empty_prog, &empty_model)
         .expect_err("model without entry module should return E6002");
@@ -349,22 +349,22 @@ fn test_unsupported_top_level_constructs_emit_e6001_diagnostic() {
 #[test]
 fn test_symbol_mangling_conventions() {
     assert_eq!(MAIN_FN, "main");
-    assert_eq!(MODULE_INIT_FN, "__kyanos_module_init");
-    assert_eq!(MODULE_INIT_DONE_GLOBAL, "__kyanos_module_init_done");
+    assert_eq!(MODULE_INIT_FN, "__incolith_module_init");
+    assert_eq!(MODULE_INIT_DONE_GLOBAL, "__incolith_module_init_done");
 
     assert_eq!(mangle_function("main"), "main");
-    assert_eq!(mangle_function("fib"), "__ky_f3_fib");
-    assert_eq!(mangle_global("count"), "__ky_g5_count");
-    assert_eq!(mangle_struct_type("Point"), "__ky_s5_Point");
-    assert_eq!(mangle_struct_ctor("Point"), "__ky_s5_Point_c");
-    assert_eq!(mangle_struct_method("Point", "len"), "__ky_s5_Point_m3_len");
+    assert_eq!(mangle_function("fib"), "__ih_f3_fib");
+    assert_eq!(mangle_global("count"), "__ih_g5_count");
+    assert_eq!(mangle_struct_type("Point"), "__ih_s5_Point");
+    assert_eq!(mangle_struct_ctor("Point"), "__ih_s5_Point_c");
+    assert_eq!(mangle_struct_method("Point", "len"), "__ih_s5_Point_m3_len");
     assert_eq!(
         mangle_struct_static_method("Point", "zero"),
-        "__ky_s5_Point_sm4_zero"
+        "__ih_s5_Point_sm4_zero"
     );
     assert_eq!(
         mangle_struct_static_field("Config", "count"),
-        "__ky_s6_Config_sf5_count"
+        "__ih_s6_Config_sf5_count"
     );
 
     // Ensure collision-prone names map to distinct LLVM symbols.
@@ -383,7 +383,7 @@ fn test_symbol_mangling_conventions() {
     assert_ne!(mangle_function("main"), mangle_global("main"));
 }
 
-/// Verifies that `CodeGenerator::describe_type` lowers a concrete `struct` type to `%__ky_s<len>_...`.
+/// Verifies that `CodeGenerator::describe_type` lowers a concrete `struct` type to `%__ih_s<len>_...`.
 #[test]
 fn test_describe_concrete_struct_type() {
     let src = r#"
@@ -404,7 +404,7 @@ struct Vec2 {
         .describe_type(vec_ty, &sema_out.model)
         .expect("concrete struct type lowering should succeed");
     assert_eq!(desc.kind, LoweredTypeKind::Basic);
-    assert_eq!(desc.llvm_ir, "%__ky_s4_Vec2 = type { double, double }");
+    assert_eq!(desc.llvm_ir, "%__ih_s4_Vec2 = type { double, double }");
 }
 
 /// Verifies that non-C-ABI `main` signatures fail cleanly with `E6001` in MVP codegen.

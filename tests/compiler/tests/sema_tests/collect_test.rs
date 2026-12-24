@@ -4,12 +4,12 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use kyanos_ast::{
+use incolith_ast::{
     BindingTarget, Decl, Ident, Program, Span, VarModifier, VariableDecl, VariableStmt,
 };
-use kyanos_diag::{FileId, Severity};
-use kyanos_parse::parse;
-use kyanos_sema::{analyze, BindingKind, SemaErrorCode, SemaOutput, SymbolKind, Visibility};
+use incolith_diag::{FileId, Severity};
+use incolith_parse::parse;
+use incolith_sema::{analyze, BindingKind, SemaErrorCode, SemaOutput, SymbolKind, Visibility};
 
 fn run_sema(src: &str) -> SemaOutput {
     let parsed = parse(src);
@@ -273,7 +273,7 @@ class #PrivateName {}
 
     // Also verify sema catches `const` without initializer if produced by fault-tolerant recovery.
     let uninit_const = Program::new(
-        vec![kyanos_ast::SourceElement::Decl(Decl::variable(
+        vec![incolith_ast::SourceElement::Decl(Decl::variable(
             VariableStmt::new(
                 VarModifier::Const,
                 vec![VariableDecl::new(

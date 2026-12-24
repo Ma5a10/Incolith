@@ -1,4 +1,4 @@
-# Kyanos 将来機能拡張計画 (Future Plan: DOD / DOP / ゲーム開発・ECS 対応)
+# Incolith 将来機能拡張計画 (Future Plan: DOD / DOP / ゲーム開発・ECS 対応)
 
 ## 1. 位置づけと運用方針 (Scope & Policy)
 
@@ -56,7 +56,7 @@ flowchart TB
 
 * **反映状況**:
   * Swift 方式の **局所排他制御（Local Exclusivity）** として [`design.md`](design.md) §3.3 に反映済み（同一呼び出し内の重複可変借用禁止、直交フィールド `&s.x`/`&s.y` は許可、ローカル借用中のルート変数変更および `T[]` リサイズ操作禁止）。
-  * 静的チェックの実装は `kyanos_sema` Phase 5（`flow.rs`）、LLVM `noalias` 最適化ヒント付与は `kyanos_codegen_llvm` Phase 7 へ位置づける。
+  * 静的チェックの実装は `incolith_sema` Phase 5（`flow.rs`）、LLVM `noalias` 最適化ヒント付与は `incolith_codegen_llvm` Phase 7 へ位置づける。
 
 ### 2.4 アリーナ／チャンクアロケータの具体化
 
@@ -64,7 +64,7 @@ flowchart TB
   * [`design.md`](design.md) §4.2 で「アリーナアロケータ」「`alloc<T>()` / `dealloc(ptr)`」への言及があるが、具体的な型・API・`using` 連携は未定義。
 * **拡張案**:
   * **フレームアリーナ (`FrameArena` / `ScratchArena`)**: `using arena = new FrameArena(bytes)` のように [`design.md`](design.md) §5.4 の `using`（`Disposable`）と組み合わせ、1 フレーム分の計算用一時バッファ・一時配列を O(1) バンプ確保し、スコープ／フレーム終了時に一括解放する標準 API を設計する。
-  * **ECS チャンク向け型付き未初期化バッファ**: ORC 管理対象外（POD / FFI-Safe `struct` 専用）の連続メモリブロックを安全に確保・整列（アライメント指定）・破棄できる `RawBuffer<T>` 的な低レベルビルディングブロックを標準ライブラリ（`kyanos:mem` 等）へ位置づける。
+  * **ECS チャンク向け型付き未初期化バッファ**: ORC 管理対象外（POD / FFI-Safe `struct` 専用）の連続メモリブロックを安全に確保・整列（アライメント指定）・破棄できる `RawBuffer<T>` 的な低レベルビルディングブロックを標準ライブラリ（`incolith:mem` 等）へ位置づける。
 
 ### 2.5 ECS フレームワーク向け型・メタプログラミング支援
 
@@ -79,7 +79,7 @@ flowchart TB
 
 * **検討案**:
   * **自動ベクトル化の促進**: `Span<T>` / `T[N]` 上の単純ループに対するコンパイラのループベクトル化支援。
-  * **組み込み SIMD 型**: ゲームの数学演算（行列・ベクトル・パーティクル更新）向けに、LLVM ベクトル型へ直接マップされる固定幅 SIMD 値型（`f32x4`, `i32x4` 等）または標準数学ライブラリ `kyanos:simd` を将来追加する。
+  * **組み込み SIMD 型**: ゲームの数学演算（行列・ベクトル・パーティクル更新）向けに、LLVM ベクトル型へ直接マップされる固定幅 SIMD 値型（`f32x4`, `i32x4` 等）または標準数学ライブラリ `incolith:simd` を将来追加する。
   * **データ並列実行**: [`design.md`](design.md) §5.11 の `spawn()` と連携し、不重複なチャンク単位（`Span<T>` 分割）をワーカースレッド群で安全に並列走査する `parallelForChunks` 的な仕組みを検討する。
 
 ```typescript
@@ -100,7 +100,7 @@ DOP の中核である「データとロジックの分離」「イミュータ�
 ### 3.1 参照型コレクションの読み取り専用ビュー (`readonly T[]` / `ReadonlyMap<K, V>`) 【優先度: 高 → 確定仕様へ昇格済み】
 
 * **反映状況**:
-  * [`design.md`](design.md) §3.5・§3.6・§3.7、[`design_type_inference.md`](design_type_inference.md)、[`kyanos_syntax_grammar.g4`](grammer/kyanos_syntax_grammar.g4) へ反映済み（`readonly T[]` = `ReadonlyArray<T>`、`ReadonlyMap<K, V>`、不変型パラメータ、`T[] -> readonly T[]` および `Map<K, V> -> ReadonlyMap<K, V>` 暗黙変換、`prefixType` 優先順位）。
+  * [`design.md`](design.md) §3.5・§3.6・§3.7、[`design_type_inference.md`](design_type_inference.md)、[`incolith_syntax_grammar.g4`](grammer/incolith_syntax_grammar.g4) へ反映済み（`readonly T[]` = `ReadonlyArray<T>`、`ReadonlyMap<K, V>`、不変型パラメータ、`T[] -> readonly T[]` および `Map<K, V> -> ReadonlyMap<K, V>` 暗黙変換、`prefixType` 優先順位）。
 * **補足（今後の拡張余地）**:
   * クラスや匿名構造体全体の深い不変ビュー（TypeScript の `Readonly<T>` 的なマップド型やディープ読み取り専用修飾子）は、DOP のさらなる拡充時に検討する。
 

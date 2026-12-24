@@ -1,9 +1,9 @@
-# Kyanos Programming Language (KyanosLang)
+# Incolith Programming Language (IncolithLang)
 
-Kyanos is a modern statically typed systems programming language designed to combine TypeScript-like developer ergonomics with C/Rust-grade native execution performance.  
+Incolith is a modern statically typed systems programming language designed to combine TypeScript-like developer ergonomics with C/Rust-grade native execution performance.  
 Targeting LLVM AOT compilation, it features bidirectional local type inference, a hybrid type system (`class` / `struct` / `interface`), deterministic memory management via Nim-inspired ORC (Optimistic Reference Counting), and zero-cost C-FFI.
 
-> **Project Status**: Early development (Stage 0 bootstrap compiler in Rust). The language specification, ANTLR v4 reference grammar, AST, Lexer, and handcrafted Parser are implemented and tested. Semantic analysis (`kyanos_sema`) is the next milestone.
+> **Project Status**: Early development (Stage 0 bootstrap compiler in Rust). The language specification, ANTLR v4 reference grammar, AST, Lexer, and handcrafted Parser are implemented and tested. Semantic analysis (`incolith_sema`) is the next milestone.
 
 ---
 
@@ -70,7 +70,7 @@ The repository is organized as a modular Rust workspace following a "Compiler as
 
 ```mermaid
 graph TD
-    Root["KyanosLang (Root)"]
+    Root["IncolithLang (Root)"]
 
     Compiler["compiler/ (Rust Stage 0 Workspace)"]
     Tests["tests/ (Compiler Test Suite)"]
@@ -80,12 +80,12 @@ graph TD
     Root --> Tests
     Root --> Design
 
-    Compiler --> C_AST["kyanos_ast (AST & Span/NodeId)"]
-    Compiler --> C_Lexer["kyanos_lexer (Lexical Analysis)"]
-    Compiler --> C_Parse["kyanos_parse (Recursive-Descent + Pratt Parser)"]
-    Compiler --> C_Sema["kyanos_sema (Semantic Analysis & Type Inference)"]
-    Compiler --> C_Codegen["kyanos_codegen_llvm (LLVM IR Codegen)"]
-    Compiler --> C_Driver["kyanos_driver (CLI Driver)"]
+    Compiler --> C_AST["incolith_ast (AST & Span/NodeId)"]
+    Compiler --> C_Lexer["incolith_lexer (Lexical Analysis)"]
+    Compiler --> C_Parse["incolith_parse (Recursive-Descent + Pratt Parser)"]
+    Compiler --> C_Sema["incolith_sema (Semantic Analysis & Type Inference)"]
+    Compiler --> C_Codegen["incolith_codegen_llvm (LLVM IR Codegen)"]
+    Compiler --> C_Driver["incolith_driver (CLI Driver)"]
     Tests --> T_Compiler["tests/compiler (Lexer & Parser Tests)"]
 ```
 
@@ -93,12 +93,12 @@ graph TD
 
 | Path | Role | Status |
 | :--- | :--- | :--- |
-| [`compiler/kyanos_ast`](./compiler/kyanos_ast) | AST definitions (`Program`, `Decl`, `Stmt`, `Expr`, `Type`, `Pattern`, `Literal`), `Span`, and `NodeId` | **Implemented** |
-| [`compiler/kyanos_lexer`](./compiler/kyanos_lexer) | Handcrafted lexer matching `kyanos_lex_grammar.g4` | **Implemented** |
-| [`compiler/kyanos_parse`](./compiler/kyanos_parse) | Fault-tolerant handcrafted recursive-descent + Pratt parser matching `kyanos_syntax_grammar.g4` | **Implemented** |
-| [`compiler/kyanos_sema`](./compiler/kyanos_sema) | Semantic analysis, bidirectional type inference, flow/FFI checks | **Planned** (stub; design plan ready) |
-| [`compiler/kyanos_codegen_llvm`](./compiler/kyanos_codegen_llvm) | LLVM IR code generation and ORC memory management insertion | **Planned** (stub) |
-| [`compiler/kyanos_driver`](./compiler/kyanos_driver) | Unified `kyanos` CLI entry point | **Planned** (placeholder CLI) |
+| [`compiler/incolith_ast`](./compiler/incolith_ast) | AST definitions (`Program`, `Decl`, `Stmt`, `Expr`, `Type`, `Pattern`, `Literal`), `Span`, and `NodeId` | **Implemented** |
+| [`compiler/incolith_lexer`](./compiler/incolith_lexer) | Handcrafted lexer matching `incolith_lex_grammar.g4` | **Implemented** |
+| [`compiler/incolith_parse`](./compiler/incolith_parse) | Fault-tolerant handcrafted recursive-descent + Pratt parser matching `incolith_syntax_grammar.g4` | **Implemented** |
+| [`compiler/incolith_sema`](./compiler/incolith_sema) | Semantic analysis, bidirectional type inference, flow/FFI checks | **Planned** (stub; design plan ready) |
+| [`compiler/incolith_codegen_llvm`](./compiler/incolith_codegen_llvm) | LLVM IR code generation and ORC memory management insertion | **Planned** (stub) |
+| [`compiler/incolith_driver`](./compiler/incolith_driver) | Unified `incolith` CLI entry point | **Planned** (placeholder CLI) |
 | [`tests/compiler`](./tests/compiler) | Integration test suites for the compiler (`lexer_test`, `parser_test`) | **Active** |
 | [`design/`](./design) | Language specifications and authoritative ANTLR v4 grammar (`.g4`) | **Active** |
 
@@ -109,7 +109,7 @@ graph TD
 Refer to [`design/`](./design) for detailed language specifications and architecture documents:
 
 * [Language Design Document (`design/design.md`)](./design/design.md) - Overall language syntax, type system, ORC memory model, error handling, and concurrency.
-* [ANTLR v4 Formal Grammar (`design/grammer/`)](./design/grammer) - Authoritative lexical (`kyanos_lex_grammar.g4`) and syntactic (`kyanos_syntax_grammar.g4`) grammar definitions.
+* [ANTLR v4 Formal Grammar (`design/grammer/`)](./design/grammer) - Authoritative lexical (`incolith_lex_grammar.g4`) and syntactic (`incolith_syntax_grammar.g4`) grammar definitions.
 * [Bidirectional Type Inference Specification (`design/design_type_inference.md`)](./design/design_type_inference.md) - Local type inference, contextual typing, reverse inference, and `double` fallback.
 * [C-FFI Specification (`design/design_ffi.md`)](./design/design_ffi.md) - Foreign Function Interface, C-ABI compatibility, and raw pointers.
 * [Tooling & Ecosystem Architecture (`design/design_tool.md`)](./design/design_tool.md) - Compiler architecture, LLVM ORC JIT (REPL), LSP server, CLI, and MCP server.
@@ -122,9 +122,9 @@ Refer to [`design/`](./design) for detailed language specifications and architec
 ### Prerequisites
 
 * Rust toolchain (2021 edition)
-* LLVM *(not yet required — will be needed once `kyanos_codegen_llvm` backend implementation begins)*
+* LLVM *(not yet required — will be needed once `incolith_codegen_llvm` backend implementation begins)*
 
-> **Note**: At the current stage, the `kyanos` CLI (`kyanos_driver`) is a placeholder that prints the compiler version. Frontend functionality (lexing and parsing) is exercised primarily through the workspace test suite.
+> **Note**: At the current stage, the `incolith` CLI (`incolith_driver`) is a placeholder that prints the compiler version. Frontend functionality (lexing and parsing) is exercised primarily through the workspace test suite.
 
 ```bash
 # Check compilation across all workspace crates
@@ -133,8 +133,8 @@ cargo check --workspace
 # Run unit and integration test suites (Lexer & Parser)
 cargo test --workspace
 
-# Build the compiler binary (kyanos CLI)
-cargo build --package kyanos_driver
+# Build the compiler binary (incolith CLI)
+cargo build --package incolith_driver
 
 # Build optimized release binary
 cargo build --release
@@ -146,12 +146,12 @@ cargo build --release
 
 1. **Stage 0: Bootstrap Compiler in Rust**
    - [x] Initial language architecture and ANTLR v4 grammar specifications (`design/`)
-   - [x] AST (`kyanos_ast`), Lexer (`kyanos_lexer`), and handcrafted Parser (`kyanos_parse`)
-   - [ ] Shared diagnostics (`kyanos_diag`) and semantic analyzer / bidirectional type inference (`kyanos_sema`)
-   - [ ] LLVM IR codegen (`kyanos_codegen_llvm`) and C-FFI
-   - [ ] Unified CLI driver (`kyanos_driver`) and tooling (REPL, LSP, MCP)
-2. **Stage 1: Self-Hosting in Kyanos**
-   - Implement the Kyanos compiler in Kyanos itself and compile it with the Stage 0 compiler
+   - [x] AST (`incolith_ast`), Lexer (`incolith_lexer`), and handcrafted Parser (`incolith_parse`)
+   - [ ] Shared diagnostics (`incolith_diag`) and semantic analyzer / bidirectional type inference (`incolith_sema`)
+   - [ ] LLVM IR codegen (`incolith_codegen_llvm`) and C-FFI
+   - [ ] Unified CLI driver (`incolith_driver`) and tooling (REPL, LSP, MCP)
+2. **Stage 1: Self-Hosting in Incolith**
+   - Implement the Incolith compiler in Incolith itself and compile it with the Stage 0 compiler
 3. **Stage 2: Full Bootstrap Verification**
    - Compile the Stage 1 compiler using itself to produce Stage 2 and verify identical binary outputs
 

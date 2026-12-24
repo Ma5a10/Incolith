@@ -4,9 +4,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use kyanos_ast::{PredefinedType, Span};
-use kyanos_diag::FileId;
-use kyanos_sema::{
+use incolith_ast::{PredefinedType, Span};
+use incolith_diag::FileId;
+use incolith_sema::{
     AnonFieldTy, AnonMethodTy, FnParamTy, FunctionTy, InferVarId, ModuleId, PrimitiveTy, ScopeKind,
     SemanticModel, Symbol, SymbolId, SymbolKind, SymbolTable, TypeInterner, TypePredicateTy,
     Visibility,

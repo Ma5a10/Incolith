@@ -1,0 +1,13 @@
+[package]
+name = "incolith_lexer"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[lib]
+
+[dependencies]
+incolith_ast = { workspace = true }
+incolith_diag = { workspace = true }
+unicode-ident = "1.0.27"

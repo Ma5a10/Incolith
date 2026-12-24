@@ -6,7 +6,7 @@
 
 //! Test helper utilities for compiler tests.
 
-use kyanos_lexer::{Lexer, TokenKind};
+use incolith_lexer::{Lexer, TokenKind};
 
 /// Collect all token kinds from input until LineTerminator or Err.
 pub fn tokenize(input: &str) -> Result<Vec<TokenKind>, String> {

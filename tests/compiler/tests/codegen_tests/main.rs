@@ -4,7 +4,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Integration and unit test suite entry point for `kyanos_codegen_llvm`.
+//! Integration and unit test suite entry point for `incolith_codegen_llvm`.
 //!
 //! All LLVM code generation tests live under `tests/compiler/tests/codegen_tests/`.
 
@@ -16,15 +16,15 @@ mod smoke_test;
 mod struct_test;
 mod types_test;
 
-use kyanos_ast::Program;
-use kyanos_diag::{FileId, SourceMap};
-use kyanos_parse::parse;
-use kyanos_sema::{analyze, SemaOutput};
+use incolith_ast::Program;
+use incolith_diag::{FileId, SourceMap};
+use incolith_parse::parse;
+use incolith_sema::{analyze, SemaOutput};
 
 /// Parses and semantically analyzes `src`, asserting that both front-end stages succeed.
 pub fn analyze_source(src: &str) -> (SourceMap, FileId, Program, SemaOutput) {
     let mut sources = SourceMap::new();
-    let fid = sources.add_file("test.ky", src);
+    let fid = sources.add_file("test.inh", src);
     let parsed = parse(src);
     assert!(
         !parsed.has_errors(),

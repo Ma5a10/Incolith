@@ -1,18 +1,18 @@
-# Kyanos コアライブラリ仕様書 (`kyanos_core` / Minimal Prelude)
+# Incolith コアライブラリ仕様書 (`incolith_core` / Minimal Prelude)
 
 ## 1. 概要 & インポート規則 (Overview)
 
-本ドキュメントは、すべての Kyanos ソースファイルに自動的にインポートされる **最小コア（Prelude）** の型・インターフェース・組み込み関数を定義する。  
-主に意味解析器（`kyanos_sema`）の型検査・型推論・構文脱糖（Desugaring）が直接依存する最小限の契約を固定することを目的とする。
+本ドキュメントは、すべての Incolith ソースファイルに自動的にインポートされる **最小コア（Prelude）** の型・インターフェース・組み込み関数を定義する。  
+主に意味解析器（`incolith_sema`）の型検査・型推論・構文脱糖（Desugaring）が直接依存する最小限の契約を固定することを目的とする。
 
-* **ライブラリ名称**: コアライブラリのバイナリ／モジュール名称は `kyanos_core` とする。
-* **自動インポート (Prelude)**: 通常の `.ky` ファイルでは `import` 文を書かずに本仕様の型・バリアント・組み込み関数をそのまま参照できる。
+* **ライブラリ名称**: コアライブラリのバイナリ／モジュール名称は `incolith_core` とする。
+* **自動インポート (Prelude)**: 通常の `.inh` ファイルでは `import` 文を書かずに本仕様の型・バリアント・組み込み関数をそのまま参照できる。
 * **明示的インポート**: 名前衝突の回避や明示的な参照を行う場合は、ES Modules 形式でインポートする。
   ```typescript
-  import * as Core from "kyanos_core"
-  import { Object, Option, Result } from "kyanos_core"
+  import * as Core from "incolith_core"
+  import { Object, Option, Result } from "incolith_core"
   ```
-* **非対象範囲**: ファイル I/O、ネットワーク、正規表現、文字列エンコーディング変換（UTF-8 等への変換は `TextEncoder` / `TextDecoder` 等の専用クラスで提供）、高度なコレクション、C-FFI ユーティリティ（`kyanos:ffi` の `FFI.*` / `c_int` 等）は自動 Prelude には含めず、明示インポートする標準ライブラリ側で定義する。
+* **非対象範囲**: ファイル I/O、ネットワーク、正規表現、文字列エンコーディング変換（UTF-8 等への変換は `TextEncoder` / `TextDecoder` 等の専用クラスで提供）、高度なコレクション、C-FFI ユーティリティ（`incolith:ffi` の `FFI.*` / `c_int` 等）は自動 Prelude には含めず、明示インポートする標準ライブラリ側で定義する。
 
 ### Prelude における型階層と構文連携
 
@@ -45,7 +45,7 @@ flowchart BT
 
 ### 2. メソッド
 
-| メソッド         | Kyanos シグネチャ                   | 説明                                                                                                             |
+| メソッド         | Incolith シグネチャ                   | 説明                                                                                                             |
 | :--------------- | :---------------------------------- | :--------------------------------------------------------------------------------------------------------------- |
 | `.equals()`      | `public equals(other: Object): bool` | 指定したオブジェクトが現在のオブジェクトと等しいかどうかを判定する。既定実装は参照同一性比較（値型では値比較）。 |
 | `.getHashCode()` | `public getHashCode(): int`         | 現在のオブジェクトのハッシュコードを返す（`Map` のキー計算等で使用）。                                           |
@@ -101,7 +101,7 @@ C-FFI への文字列受け渡し用バッファを所有する値型構造体�
 
 | メンバ     | シグネチャ                       | 説明                                                                                                         |
 | :--------- | :------------------------------- | :----------------------------------------------------------------------------------------------------------- |
-| `.asPtr()` | `public asPtr(): *const ubyte`   | NUL 終端バイト列の先頭不変ポインタを返す（一時式 `s.toCString().asPtr()` の変数束縛は `kyanos_sema` で禁止） |
+| `.asPtr()` | `public asPtr(): *const ubyte`   | NUL 終端バイト列の先頭不変ポインタを返す（一時式 `s.toCString().asPtr()` の変数束縛は `incolith_sema` で禁止） |
 | `.length`  | `public readonly length: size_t` | 末尾の NUL バイトを除いた UTF-8 バイト長を返す                                                               |
 
 ---
@@ -237,7 +237,7 @@ interface Disposable {
 
 ### 8.1 `class Promise<T>`
 
-| 役割                 | 意味解析 (`kyanos_sema`) での扱い                                                                                 |
+| 役割                 | 意味解析 (`incolith_sema`) での扱い                                                                                 |
 | :------------------- | :---------------------------------------------------------------------------------------------------------------- |
 | `async` 関数の戻り値 | `async function f(): Promise<T>` の本体内の `return expr` は `T` 型（`Promise<void>` なら値なし）として検査される |
 | `await expr` 式      | `expr` の型が `Promise<T>` であることを検査し、式全体の型を `T` として導出する（`async` コンテキスト内のみ許可）  |
@@ -280,7 +280,7 @@ interface Disposable {
 | `dealloc<T>()` | `function dealloc<T>(ptr: *T): void` | `alloc` で確保した領域を解放する（`unsafe` 必須）                      |
 
 > [!NOTE]
-> C-FFI 用の詳細ユーティリティ（`FFI.intoRaw`, `FFI.borrowRaw<T>`, `FFI.fromRaw<T>`, `c_char`, `c_int`, `c_long`, `c_ulong`）は [`design_ffi.md`](design_ffi.md) に従い `kyanos:ffi`（明示インポート）に配置し、自動 Prelude (`kyanos_core`) には含めない。
+> C-FFI 用の詳細ユーティリティ（`FFI.intoRaw`, `FFI.borrowRaw<T>`, `FFI.fromRaw<T>`, `c_char`, `c_int`, `c_long`, `c_ulong`）は [`design_ffi.md`](design_ffi.md) に従い `incolith:ffi`（明示インポート）に配置し、自動 Prelude (`incolith_core`) には含めない。
 
 ---
 
@@ -303,9 +303,9 @@ interface Disposable {
 
 ---
 
-## 11. `kyanos_sema` への導入優先度 (Bootstrap Tiers)
+## 11. `incolith_sema` への導入優先度 (Bootstrap Tiers)
 
-意味解析（`compiler/kyanos_sema`）を段階的に立ち上げる際の組み込み登録順は以下の通りとする。
+意味解析（`compiler/incolith_sema`）を段階的に立ち上げる際の組み込み登録順は以下の通りとする。
 
 | Tier                           | 対象シンボル                                                                                                                                                                                    | 依存する意味解析機能                                                                                          |
 | :----------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------ |

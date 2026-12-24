@@ -4,9 +4,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Unified tests for Kyanos AST nodes and data structures.
+//! Unified tests for Incolith AST nodes and data structures.
 
-use kyanos_ast::{
+use incolith_ast::{
     precedence, Accessibility, AccessorKind, AnonymousStructField, AnonymousStructMember,
     AnonymousStructMethod, Argument, ArrayElement, ArraySize, ArrowBody, AssignOp, Associativity,
     Attribute, AttributeArg, AttributeInput, BinaryOp, BindingTarget, Block, CStringLiteral,

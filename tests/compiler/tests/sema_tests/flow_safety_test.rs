@@ -9,15 +9,15 @@
 //! escape (`E3007`), local exclusivity (`E3008`), `return` exhaustiveness (`E3005`),
 //! and unreachable code warnings (`W1002`).
 
-use kyanos_ast::{ExprKind, StmtKind};
-use kyanos_diag::SourceMap;
-use kyanos_parse::parse;
-use kyanos_sema::{analyze, SemaErrorCode, SemaOutput, SymbolId};
+use incolith_ast::{ExprKind, StmtKind};
+use incolith_diag::SourceMap;
+use incolith_parse::parse;
+use incolith_sema::{analyze, SemaErrorCode, SemaOutput, SymbolId};
 
 /// Parses and runs semantic analysis on `src`, asserting zero parse errors.
 fn run_sema(src: &str) -> SemaOutput {
     let mut sources = SourceMap::new();
-    let fid = sources.add_file("test.ky", src);
+    let fid = sources.add_file("test.inh", src);
     let parsed = parse(src);
     assert!(
         !parsed.has_errors(),
@@ -263,7 +263,7 @@ function inspect(name: string?): int {
 }
 "#;
     let mut sources = SourceMap::new();
-    let fid = sources.add_file("side.ky", side_src);
+    let fid = sources.add_file("side.inh", side_src);
     let parsed = parse(side_src);
     assert!(!parsed.has_errors());
     let side_out = analyze(&parsed.program, fid);
@@ -287,12 +287,12 @@ function inspect(name: string?): int {
 
 /// Extracts the receiver `NodeId` of the member access returned inside the first `if` branch.
 fn extract_first_if_return_member_target(
-    program: &kyanos_ast::Program,
-) -> Option<kyanos_ast::NodeId> {
-    let kyanos_ast::SourceElement::Decl(decl) = program.elements.first()? else {
+    program: &incolith_ast::Program,
+) -> Option<incolith_ast::NodeId> {
+    let incolith_ast::SourceElement::Decl(decl) = program.elements.first()? else {
         return None;
     };
-    let kyanos_ast::DeclKind::Function(func) = &decl.kind else {
+    let incolith_ast::DeclKind::Function(func) = &decl.kind else {
         return None;
     };
     let StmtKind::If(if_stmt) = &func.body.as_ref()?.statements.first()?.kind else {

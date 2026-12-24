@@ -4,7 +4,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use kyanos_sema::{PreludeSymbols, PrimitiveTy, SemanticModel, SymbolTable, Ty, TypeInterner};
+use incolith_sema::{PreludeSymbols, PrimitiveTy, SemanticModel, SymbolTable, Ty, TypeInterner};
 
 #[test]
 fn test_prelude_registers_core_types_and_members() {

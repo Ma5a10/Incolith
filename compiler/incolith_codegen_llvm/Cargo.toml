@@ -1,0 +1,29 @@
+[package]
+name = "incolith_codegen_llvm"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+incolith_ast = { workspace = true }
+incolith_diag = { workspace = true }
+incolith_sema = { workspace = true }
+
+# Official Windows LLVM archives ship `LLVM-C.lib`/`LLVM-C.dll` with a curated target set,
+# while `llvm-config --system-libs` embeds non-existent CI paths (`S:/.../zstd_static.lib`)
+# that break `llvm-sys`'s default linker step.
+[target.'cfg(target_env = "msvc")'.dependencies]
+inkwell = { version = "0.11.0", default-features = false, features = [
+    "llvm23-1-no-llvm-linking",
+    "target-x86",
+    "target-aarch64",
+    "target-arm",
+    "target-riscv",
+    "target-webassembly",
+    "target-bpf",
+    "target-nvptx",
+] }
+
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+inkwell = { version = "0.11.0", features = ["llvm23-1"] }

@@ -1,8 +1,8 @@
-# Kyanos 型推論仕様書 (Type Inference Specification)
+# Incolith 型推論仕様書 (Type Inference Specification)
 
 ## 1. 基本方針 (Overview & Philosophy)
 
-Kyanos の型システムは、**「TypeScript/JavaScript の親しみやすく軽快な書き味」** と **「AOTコンパイルによる C/Rust 級の実行性能・メモリ安全性」** の両立を基本思想とする。
+Incolith の型システムは、**「TypeScript/JavaScript の親しみやすく軽快な書き味」** と **「AOTコンパイルによる C/Rust 級の実行性能・メモリ安全性」** の両立を基本思想とする。
 
 この目的を達成するため、型推論には **双方向 局所型推論 (Bidirectional Local Type Inference)** を採用する。
 
@@ -79,7 +79,7 @@ function sum(arr: int[]): int {
 * 要素がすべて整数表記リテラル（例: `let arr = [1, 2, 3];`）の場合も、2.1 の規則に従い、後続で `int[]` 等として使われなければ **`double[]`** にフォールバックし、`int[]` / `readonly int[]` を受け取る関数に渡されるなど整数配列の制約があれば **`int[]`**（または `readonly int[]`）に逆推論される。
 
 #### 異種要素の混在と `Object` 頂点型への暗黙アップキャスト禁止
-Kyanos はすべての型が `Object` から派生する統一型階層を持つが、タイプミスによる意図しないボックス化（Heap Boxing）を防ぐため、**型注釈のない配列リテラルにおいて無関係な型を `Object[]` へ暗黙にまとめることは禁止（コンパイルエラー）** とする。
+Incolith はすべての型が `Object` から派生する統一型階層を持つが、タイプミスによる意図しないボックス化（Heap Boxing）を防ぐため、**型注釈のない配列リテラルにおいて無関係な型を `Object[]` へ暗黙にまとめることは禁止（コンパイルエラー）** とする。
 
 * **推論が許可される共通型**:
   1. すべての要素が同一の型 `T` である場合（$\to$ `T[]`）。
@@ -105,7 +105,7 @@ let boxed: Object[] = [1, "hello"]; // OK: explicit Object[] allows auto-boxing
 
 ### 3.2 空配列リテラル `[]` の推論仕様
 
-要素が存在しない空配列 `[]` は、単体では要素型 `T` を決定できない。Kyanos では段階的に推論能力を拡張する。
+要素が存在しない空配列 `[]` は、単体では要素型 `T` を決定できない。Incolith では段階的に推論能力を拡張する。
 
 #### 第1段階 (現行仕様: パターンB「文脈必須 / Contextual Typing」)
 前後の文脈から「期待される型（Expected Type）」が存在する場所（`T[]`, `readonly T[]`, `T[N]`）でのみ、空配列 `[]` の直接記述を許可する。
@@ -322,7 +322,7 @@ class Box<T> {
     value: T;
     constructor(value: T) { this.value = value; }
 }
-let boxed = new Box("Kyanos"); // Inferred as Box<string>
+let boxed = new Box("Incolith"); // Inferred as Box<string>
 ```
 
 ---

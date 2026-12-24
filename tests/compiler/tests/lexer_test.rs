@@ -5,7 +5,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use compiler_tests::tokenize;
-use kyanos_lexer::{Lexer, TokenKind};
+use incolith_lexer::{Lexer, TokenKind};
 
 #[test]
 fn test_operators_continuous() {
@@ -570,7 +570,7 @@ fn test_logical_and_relational_operators() {
 
 #[test]
 fn test_all_assignment_operators() {
-    // All 16 assignment operators defined in Kyanos grammar
+    // All 16 assignment operators defined in Incolith grammar
     let tokens = tokenize("= += -= *= /= %= **= <<= >>= >>>= &= |= ^= &&= ||= ??=").unwrap();
     assert_eq!(
         tokens,

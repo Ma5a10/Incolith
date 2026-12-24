@@ -1,0 +1,18 @@
+[package]
+name = "incolith_driver"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "incolith"
+path = "src/main.rs"
+
+[dependencies]
+incolith_ast = { workspace = true }
+incolith_diag = { workspace = true }
+incolith_lexer = { workspace = true }
+incolith_parse = { workspace = true }
+incolith_sema = { workspace = true }
+incolith_codegen_llvm = { workspace = true }

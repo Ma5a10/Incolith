@@ -1,13 +1,13 @@
 [workspace]
 resolver = "2"
 members = [
-    "compiler/kyanos_ast",
-    "compiler/kyanos_diag",
-    "compiler/kyanos_lexer",
-    "compiler/kyanos_parse",
-    "compiler/kyanos_sema",
-    "compiler/kyanos_codegen_llvm",
-    "compiler/kyanos_driver",
+    "compiler/incolith_ast",
+    "compiler/incolith_diag",
+    "compiler/incolith_lexer",
+    "compiler/incolith_parse",
+    "compiler/incolith_sema",
+    "compiler/incolith_codegen_llvm",
+    "compiler/incolith_driver",
     "tests/compiler",
 ]
 
@@ -19,10 +19,10 @@ license = "MPL-2.0"
 
 [workspace.dependencies]
 # Internal crates
-kyanos_ast = { path = "compiler/kyanos_ast" }
-kyanos_diag = { path = "compiler/kyanos_diag" }
-kyanos_lexer = { path = "compiler/kyanos_lexer" }
-kyanos_parse = { path = "compiler/kyanos_parse" }
-kyanos_sema = { path = "compiler/kyanos_sema" }
-kyanos_codegen_llvm = { path = "compiler/kyanos_codegen_llvm" }
-kyanos_driver = { path = "compiler/kyanos_driver" }
+incolith_ast = { path = "compiler/incolith_ast" }
+incolith_diag = { path = "compiler/incolith_diag" }
+incolith_lexer = { path = "compiler/incolith_lexer" }
+incolith_parse = { path = "compiler/incolith_parse" }
+incolith_sema = { path = "compiler/incolith_sema" }
+incolith_codegen_llvm = { path = "compiler/incolith_codegen_llvm" }
+incolith_driver = { path = "compiler/incolith_driver" }

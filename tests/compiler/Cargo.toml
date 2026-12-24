@@ -7,9 +7,9 @@ license.workspace = true
 publish = false
 
 [dependencies]
-kyanos_ast = { workspace = true }
-kyanos_diag = { workspace = true }
-kyanos_lexer = { workspace = true }
-kyanos_parse = { workspace = true }
-kyanos_sema = { workspace = true }
-kyanos_codegen_llvm = { workspace = true }
+incolith_ast = { workspace = true }
+incolith_diag = { workspace = true }
+incolith_lexer = { workspace = true }
+incolith_parse = { workspace = true }
+incolith_sema = { workspace = true }
+incolith_codegen_llvm = { workspace = true }

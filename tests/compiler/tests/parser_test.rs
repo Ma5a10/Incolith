@@ -4,7 +4,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use kyanos_ast::{
+use incolith_ast::{
     AccessorKind, AnonymousStructMember, ArraySize, ArrowBody, AssignOp, AttributeInput, BinaryOp,
     BindingTarget, Block, ClassElementName, ClassMember, DeclKind, EnumVariant, ExportKind, Expr,
     ExprKind, ExternMember, ForInit, ForIterationKind, ForStmt, ImportClause, InterfaceMember,
@@ -14,8 +14,8 @@ use kyanos_ast::{
     StructFieldInit, StructFieldPattern, StructMember, SwitchCase, SwitchExprArm,
     TemplateStringPart, Type, TypeKind, VarModifier,
 };
-use kyanos_lexer::TokenKind;
-use kyanos_parse::{parse, parse_expr, ParseError, ParseErrorKind, ParseOutput, Parser};
+use incolith_lexer::TokenKind;
+use incolith_parse::{parse, parse_expr, ParseError, ParseErrorKind, ParseOutput, Parser};
 
 fn parse_expr_ok(source: &str) -> Expr {
     let mut parser = Parser::new(source);
@@ -538,7 +538,7 @@ fn test_postfix_chains_generics_and_new() {
     ));
 
     // New expression: args belong to `New`, not inner `Call`.
-    let new_box = parse_expr_ok(r#"new Box<int>("Kyanos")"#);
+    let new_box = parse_expr_ok(r#"new Box<int>("Incolith")"#);
     let ExprKind::New {
         callee,
         type_arguments: Some(ta),
@@ -1570,7 +1570,7 @@ extern "C" {
     const stdout: rawptr
 }
 
-export extern "C" function kyanos_sum_ints(count: int, ...args: VaList): int {
+export extern "C" function incolith_sum_ints(count: int, ...args: VaList): int {
     return count
 }
 
@@ -1659,7 +1659,7 @@ extern "C" function puts(s: *const ubyte): int
 }
 
 #[test]
-fn test_end_to_end_kyanos_showcase_and_recovery() {
+fn test_end_to_end_incolith_showcase_and_recovery() {
     let showcase = r#"
 import { println } from "std/io"
 
@@ -1709,7 +1709,7 @@ export function main(): int {
 
 #[test]
 fn test_recursion_depth_limit_prevents_stack_overflow() {
-    use kyanos_parse::MAX_RECURSION_DEPTH;
+    use incolith_parse::MAX_RECURSION_DEPTH;
 
     assert_eq!(MAX_RECURSION_DEPTH, 128);
 
@@ -1800,7 +1800,7 @@ fn test_recursion_depth_limit_prevents_stack_overflow() {
 
 #[test]
 fn test_parse_options_custom_recursion_depth() {
-    use kyanos_parse::{parse_expr_with_options, parse_with_options, ParseError, ParseOptions};
+    use incolith_parse::{parse_expr_with_options, parse_with_options, ParseError, ParseOptions};
 
     // ParseError is boxed so Result<T, ParseError> carries only pointer-sized Err payloads.
     assert_eq!(
@@ -2255,8 +2255,8 @@ fn test_is_and_as_with_ternary_and_optional_types() {
 
 #[test]
 fn test_utf8_slice_safety_and_unicode_escape_validation() {
-    use kyanos_lexer::Token;
-    use kyanos_parse::TokenStream;
+    use incolith_lexer::Token;
+    use incolith_parse::TokenStream;
 
     // 1. `\uXXXX` with multibyte UTF-8 characters must return InvalidLiteral without panicking.
     let mb_u4_src = r#""\uあい""#;
@@ -2519,13 +2519,13 @@ fn test_optional_chain_rejected_as_assignment_and_update_target() {
 
 #[test]
 fn test_lexer_error_span_newline_preservation_and_total_cap() {
-    use kyanos_parse::stream::MAX_TOTAL_LEXER_ERRORS;
+    use incolith_parse::stream::MAX_TOTAL_LEXER_ERRORS;
 
     // 1. Invalid token after comments/newlines reports exact Span (with base_offset) and
     //    preserves `has_leading_newline` on the following statement so no ExpectedEos cascades.
     let src = "let a = 1\n// skip this comment\n  @ let b = 2";
     let at_offset = src.find('@').expect("'@' present");
-    let (stream, errs) = kyanos_parse::TokenStream::with_offset(src, 100);
+    let (stream, errs) = incolith_parse::TokenStream::with_offset(src, 100);
     assert_eq!(errs.len(), 1);
     assert!(matches!(errs[0].kind(), ParseErrorKind::LexerError(_)));
     assert_eq!(
@@ -2551,7 +2551,7 @@ fn test_lexer_error_span_newline_preservation_and_total_cap() {
 
     // 2. Alternating invalid/valid tokens (`@a@a...`) terminate at MAX_TOTAL_LEXER_ERRORS.
     let alternating = "@a".repeat(MAX_TOTAL_LEXER_ERRORS + 500);
-    let (capped_stream, capped_errs) = kyanos_parse::TokenStream::new(&alternating);
+    let (capped_stream, capped_errs) = incolith_parse::TokenStream::new(&alternating);
     assert_eq!(capped_errs.len(), MAX_TOTAL_LEXER_ERRORS);
     // Stream must still terminate cleanly at EOF.
     let mut p_capped = Parser::from_stream(capped_stream);
@@ -2713,7 +2713,7 @@ fn test_single_pass_template_string_parsing() {
     );
 
     // 5. Pure template nesting respects `max_recursion_depth` without allocating sub-parsers.
-    use kyanos_parse::{parse_expr_with_options, ParseOptions};
+    use incolith_parse::{parse_expr_with_options, ParseOptions};
     let strict_opts = ParseOptions::new().with_max_recursion_depth(3);
     let deep_tpl = format!("{}`1`{}", "`${".repeat(4), "}`".repeat(4));
     let (_, deep_errs) = parse_expr_with_options(&deep_tpl, strict_opts);
@@ -2959,16 +2959,16 @@ fn test_parser_3_2_ternary_float_node_id_and_diagnostics() {
     let mut p_id = Parser::new("let x = 1");
     let _ = p_id.alloc_id();
     let cp = p_id.checkpoint();
-    assert_eq!(p_id.alloc_id(), kyanos_ast::NodeId::new(1));
-    assert_eq!(p_id.alloc_id(), kyanos_ast::NodeId::new(2));
+    assert_eq!(p_id.alloc_id(), incolith_ast::NodeId::new(1));
+    assert_eq!(p_id.alloc_id(), incolith_ast::NodeId::new(2));
     p_id.restore(cp);
-    assert_eq!(p_id.alloc_id(), kyanos_ast::NodeId::new(1));
+    assert_eq!(p_id.alloc_id(), incolith_ast::NodeId::new(1));
 
     // `NodeId::DUMMY` exhaustion records a single diagnostic rather than silently reusing DUMMY.
     let mut p_max = Parser::with_offset("a", 0, u32::MAX - 1);
-    assert_eq!(p_max.alloc_id(), kyanos_ast::NodeId::new(u32::MAX - 1));
-    assert_eq!(p_max.alloc_id(), kyanos_ast::NodeId::DUMMY);
-    assert_eq!(p_max.alloc_id(), kyanos_ast::NodeId::DUMMY);
+    assert_eq!(p_max.alloc_id(), incolith_ast::NodeId::new(u32::MAX - 1));
+    assert_eq!(p_max.alloc_id(), incolith_ast::NodeId::DUMMY);
+    assert_eq!(p_max.alloc_id(), incolith_ast::NodeId::DUMMY);
     assert_eq!(p_max.errors().len(), 1);
 
     // 6. Error messages render readable token symbols/labels instead of raw Rust enum names.
@@ -3247,8 +3247,8 @@ fn test_async_arrow_grammar_alignment_and_nested_tuple_object_defaults() {
 
 #[test]
 fn test_new_newline_generic_arrow_switch_expr_grouping_and_span_consistency() {
-    use kyanos_lexer::Token;
-    use kyanos_parse::TokenStream;
+    use incolith_lexer::Token;
+    use incolith_parse::TokenStream;
 
     // 1. `new Foo` followed by a newline `<T>(x: T) => x` splits into two statements.
     let block = parse_block_ok("{\n let a = new Foo\n<T>(x: T) => x\n}");

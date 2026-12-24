@@ -1,6 +1,6 @@
 # Compiler Tests (`compiler_tests`)
 
-This crate provides integration and unit tests for the Kyanos compiler crates (`kyanos_lexer`, `kyanos_parse`, `kyanos_sema`, `kyanos_codegen_llvm`, `kyanos_driver`).
+This crate provides integration and unit tests for the Incolith compiler crates (`incolith_lexer`, `incolith_parse`, `incolith_sema`, `incolith_codegen_llvm`, `incolith_driver`).
 
 ## Structure
 
@@ -10,7 +10,7 @@ This crate provides integration and unit tests for the Kyanos compiler crates (`
   - `diag_test.rs`: Shared diagnostic infrastructure and rendering tests.
   - `lexer_test.rs`: Lexer tests.
   - `parser_test.rs`: Parser tests.
-  - `sema_tests/`: Semantic analysis (`kyanos_sema`) test suite (`main.rs` + feature-specific test modules).
+  - `sema_tests/`: Semantic analysis (`incolith_sema`) test suite (`main.rs` + feature-specific test modules).
 
 ## Running Tests
 

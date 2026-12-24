@@ -4,7 +4,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Integration and unit test suite entry point for `kyanos_sema`.
+//! Integration and unit test suite entry point for `incolith_sema`.
 //!
 //! All semantic analysis tests live under `tests/compiler/tests/sema_tests/`.
 

@@ -6,8 +6,8 @@
 
 //! Tests for Phase 2 expression, operator, cast, pointer, `sizeof`, and `E6001` codegen.
 
-use kyanos_codegen_llvm::{compile_to_ir, CodeGenerator, CodegenErrorCode, CodegenOptions};
-use kyanos_sema::PointerWidth;
+use incolith_codegen_llvm::{compile_to_ir, CodeGenerator, CodegenErrorCode, CodegenOptions};
+use incolith_sema::PointerWidth;
 
 use crate::analyze_source;
 
@@ -41,7 +41,7 @@ function double_ops(a: double, b: double): double {
     let codegen = CodeGenerator::new();
     codegen
         .with_jit(&program, &sema_out.model, |jit| {
-            // SAFETY: Signatures match compiled Kyanos functions.
+            // SAFETY: Signatures match compiled Incolith functions.
             unsafe {
                 let s = jit.call_2::<i32, i32, i32>("signed_ops", -17, 5)?;
                 assert_eq!(s, -124);
@@ -90,7 +90,7 @@ function min_i64(): i64 {
     let codegen = CodeGenerator::new();
     codegen
         .with_jit(&program, &sema_out.model, |jit| {
-            // SAFETY: Signatures match compiled Kyanos functions.
+            // SAFETY: Signatures match compiled Incolith functions.
             unsafe {
                 assert_eq!(jit.call_0::<i8>("min_i8")?, i8::MIN);
                 assert_eq!(jit.call_0::<i16>("min_i16")?, i16::MIN);
@@ -136,7 +136,7 @@ function fpow64(a: double, b: double): double {
     let codegen = CodeGenerator::new();
     codegen
         .with_jit(&program, &sema_out.model, |jit| {
-            // SAFETY: Signatures match compiled Kyanos functions.
+            // SAFETY: Signatures match compiled Incolith functions.
             unsafe {
                 assert_eq!(jit.call_2::<i32, i32, i32>("ipow", 2, 10)?, 1024);
                 assert_eq!(jit.call_2::<i32, i32, i32>("ipow", 0, 0)?, 1);
@@ -183,7 +183,7 @@ function shift_64(x: ulong, sh: byte): ulong {
     let codegen = CodeGenerator::new();
     codegen
         .with_jit(&program, &sema_out.model, |jit| {
-            // SAFETY: Signatures match compiled Kyanos functions.
+            // SAFETY: Signatures match compiled Incolith functions.
             unsafe {
                 let b = jit.call_2::<i32, i32, i32>("bit_ops", 0x0F0F, 0x3333)?;
                 assert_eq!(b, (0x0F0F & 0x3333) | (!0x0F0F ^ 0x3333));
@@ -239,7 +239,7 @@ function cmp_nan(): int {
     let codegen = CodeGenerator::new();
     codegen
         .with_jit(&program, &sema_out.model, |jit| {
-            // SAFETY: Signatures match compiled Kyanos functions.
+            // SAFETY: Signatures match compiled Incolith functions.
             unsafe {
                 assert_eq!(
                     jit.call_2::<i32, u32, i32>("cmp_signed_vs_unsigned", -1, 0xFFFF_FFFF)?,
@@ -315,7 +315,7 @@ function test_inc_dec(): int {
     let codegen = CodeGenerator::new();
     codegen
         .with_jit(&program, &sema_out.model, |jit| {
-            // SAFETY: Signatures match compiled Kyanos functions.
+            // SAFETY: Signatures match compiled Incolith functions.
             unsafe {
                 jit.run_module_init()?;
                 assert_eq!(jit.call_0::<i32>("test_single_eval")?, 1501);
@@ -364,7 +364,7 @@ function cast_pointers(addr: size_t): size_t {
     let codegen = CodeGenerator::new();
     codegen
         .with_jit(&program, &sema_out.model, |jit| {
-            // SAFETY: Signatures match compiled Kyanos functions.
+            // SAFETY: Signatures match compiled Incolith functions.
             unsafe {
                 // -1 as i8 = -1 -> i32(-1) -> u32(u32::MAX) -> f64 -> f32 -> i32::MAX (saturated)
                 let res = jit.call_1::<i32, i32>("cast_numeric_and_char", 12)?;
@@ -441,7 +441,7 @@ function pointer_ops(): int {
     let codegen = CodeGenerator::new();
     codegen
         .with_jit(&program, &sema_out.model, |jit| {
-            // SAFETY: Signatures match compiled Kyanos functions.
+            // SAFETY: Signatures match compiled Incolith functions.
             unsafe {
                 // x becomes 15, then swapped with y=25 => x=25, y=15 => 25*100 + 15*10 + 2 + 1 = 2653
                 assert_eq!(jit.call_0::<i32>("pointer_ops")?, 2653);

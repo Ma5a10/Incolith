@@ -6,8 +6,8 @@
 
 //! Tests for Phase 4 value-type `struct` layouts, literals, fields, methods, constructors, and equality.
 
-use kyanos_codegen_llvm::{compile_and_verify, compile_to_ir, CodeGenerator, CodegenErrorCode};
-use kyanos_sema::SymbolKind;
+use incolith_codegen_llvm::{compile_and_verify, compile_to_ir, CodeGenerator, CodegenErrorCode};
+use incolith_sema::SymbolKind;
 
 use crate::analyze_source;
 
@@ -57,10 +57,10 @@ function test_layouts(): int {
     let (_sources, _fid, program, sema_out) = analyze_source(src);
     let out = compile_and_verify(&program, &sema_out.model)
         .expect("forward-referenced, nested, self-pointer, and empty structs should verify");
-    assert!(out.ir.contains("%__ky_s5_Outer = type"));
-    assert!(out.ir.contains("%__ky_s5_Inner = type { i32, double }"));
-    assert!(out.ir.contains("%__ky_s4_Node = type { i32, ptr }"));
-    assert!(out.ir.contains("%__ky_s5_Empty = type {}"));
+    assert!(out.ir.contains("%__ih_s5_Outer = type"));
+    assert!(out.ir.contains("%__ih_s5_Inner = type { i32, double }"));
+    assert!(out.ir.contains("%__ih_s4_Node = type { i32, ptr }"));
+    assert!(out.ir.contains("%__ih_s5_Empty = type {}"));
 
     CodeGenerator::new()
         .with_jit(&program, &sema_out.model, |jit| {
@@ -137,7 +137,7 @@ function test_spread_variants(): int {
     let (_sources, _fid, program, sema_out) = analyze_source(src);
     CodeGenerator::new()
         .with_jit(&program, &sema_out.model, |jit| {
-            // SAFETY: Signatures match Kyanos functions returning `i32`.
+            // SAFETY: Signatures match Incolith functions returning `i32`.
             unsafe {
                 jit.run_module_init()?;
                 assert_eq!(jit.call_0::<i32>("test_defaults_and_shorthand")?, 101);
@@ -322,7 +322,7 @@ function bump_via_ref(c: &Counter): void {
 }
 
 function test_all(): int {
-    // `total_created` starts at 10 via `__kyanos_module_init`.
+    // `total_created` starts at 10 via `__incolith_module_init`.
     let c1 = new Counter(5);
     // `c1.value` = 105, `c1.step` = 2, `total_created` = 11.
     c1.inc();
@@ -357,7 +357,7 @@ function test_all(): int {
 "#;
     let (_sources, _fid, program, sema_out) = analyze_source(src);
 
-    // Also verify the `kyanos_sema` feedback contracts directly.
+    // Also verify the `incolith_sema` feedback contracts directly.
     let entry = sema_out.model.entry_module().unwrap();
     let counter_sym = sema_out
         .model
@@ -523,13 +523,13 @@ function test_no_collision(): int {
     let (_sources, _fid, program, sema_out) = analyze_source(src);
     let out = compile_and_verify(&program, &sema_out.model)
         .expect("collision-prone struct members should verify without LLVM symbol renaming");
-    assert!(out.ir.contains("@__ky_s3_Foo_c("));
-    assert!(out.ir.contains("@__ky_s3_Foo_m4_ctor("));
-    assert!(out.ir.contains("@__ky_s3_Foo_sf3_baz"));
-    assert!(out.ir.contains("@__ky_s3_Foo_sm6_baz_fn("));
-    assert!(out.ir.contains("@__ky_s3_Foo_m14_static__baz_fn("));
-    assert!(out.ir.contains("@__ky_s1_A_sm1_b("));
-    assert!(out.ir.contains("@__ky_s9_A__static_m1_b("));
+    assert!(out.ir.contains("@__ih_s3_Foo_c("));
+    assert!(out.ir.contains("@__ih_s3_Foo_m4_ctor("));
+    assert!(out.ir.contains("@__ih_s3_Foo_sf3_baz"));
+    assert!(out.ir.contains("@__ih_s3_Foo_sm6_baz_fn("));
+    assert!(out.ir.contains("@__ih_s3_Foo_m14_static__baz_fn("));
+    assert!(out.ir.contains("@__ih_s1_A_sm1_b("));
+    assert!(out.ir.contains("@__ih_s9_A__static_m1_b("));
 
     CodeGenerator::new()
         .with_jit(&program, &sema_out.model, |jit| {

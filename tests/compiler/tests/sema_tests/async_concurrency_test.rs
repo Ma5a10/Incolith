@@ -8,14 +8,14 @@
 //! `try` × `async`, `struct`/anonymous-struct `async` `this` snapshots, `spawn`,
 //! static `Sendable` checks (`E3009`), and the `design/design.md` §5.11 sample.
 
-use kyanos_diag::SourceMap;
-use kyanos_parse::parse;
-use kyanos_sema::{analyze, SemaErrorCode, SemaOutput, SymbolId};
+use incolith_diag::SourceMap;
+use incolith_parse::parse;
+use incolith_sema::{analyze, SemaErrorCode, SemaOutput, SymbolId};
 
 /// Parses and runs semantic analysis on `src`, asserting zero parse errors.
 fn run_sema(src: &str) -> SemaOutput {
     let mut sources = SourceMap::new();
-    let fid = sources.add_file("test.ky", src);
+    let fid = sources.add_file("test.inh", src);
     let parsed = parse(src);
     assert!(
         !parsed.has_errors(),

@@ -4,9 +4,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use kyanos_diag::{FileId, Severity};
-use kyanos_parse::parse;
-use kyanos_sema::{analyze, analyze_with_options, SemaErrorCode, SemaOptions, SemaOutput, Ty};
+use incolith_diag::{FileId, Severity};
+use incolith_parse::parse;
+use incolith_sema::{analyze, analyze_with_options, SemaErrorCode, SemaOptions, SemaOutput, Ty};
 
 /// Parses `src` and executes semantic analysis with default options.
 fn run_sema(src: &str) -> SemaOutput {
@@ -66,7 +66,7 @@ fn assert_clean(out: &SemaOutput) {
 fn assert_var_type(out: &SemaOutput, name: &str, expected: &str) {
     let mut found = None;
     for i in 0..out.model.symbols.symbol_count() {
-        let sym = out.model.symbols.get(kyanos_sema::SymbolId::new(i as u32));
+        let sym = out.model.symbols.get(incolith_sema::SymbolId::new(i as u32));
         if sym.name == name {
             found = sym
                 .ty

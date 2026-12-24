@@ -1,6 +1,6 @@
-# Kyanos Compiler Errors & Warnings Reference
+# Incolith Compiler Errors & Warnings Reference
 
-This document is a reference summarizing the diagnostic codes (errors and warnings), emitted messages, and descriptions defined in the current implementation of the Kyanos compiler (Stage 0).
+This document is a reference summarizing the diagnostic codes (errors and warnings), emitted messages, and descriptions defined in the current implementation of the Incolith compiler (Stage 0).
 
 - Compiler diagnostic messages themselves are emitted in **English**.
 - Placeholders written as `<...>` in the tables are replaced at runtime with concrete identifiers, type names, tokens, values, etc.
@@ -9,11 +9,11 @@ This document is a reference summarizing the diagnostic codes (errors and warnin
   - **Reserved (not emitted)**: Defined as an enum variant, but not yet emitted anywhere in the current implementation.
 
 > Canonical sources:
-> - Shared diagnostic types: [`compiler/kyanos_diag/src/diagnostic.rs`](../../compiler/kyanos_diag/src/diagnostic.rs)
-> - Lexing: [`compiler/kyanos_lexer/src/error.rs`](../../compiler/kyanos_lexer/src/error.rs), [`compiler/kyanos_lexer/src/lib.rs`](../../compiler/kyanos_lexer/src/lib.rs)
-> - Parsing: [`compiler/kyanos_parse/src/error.rs`](../../compiler/kyanos_parse/src/error.rs)
-> - Semantic analysis: [`compiler/kyanos_sema/src/diagnostic.rs`](../../compiler/kyanos_sema/src/diagnostic.rs)
-> - Code generation: [`compiler/kyanos_codegen_llvm/src/error.rs`](../../compiler/kyanos_codegen_llvm/src/error.rs)
+> - Shared diagnostic types: [`compiler/incolith_diag/src/diagnostic.rs`](../../compiler/incolith_diag/src/diagnostic.rs)
+> - Lexing: [`compiler/incolith_lexer/src/error.rs`](../../compiler/incolith_lexer/src/error.rs), [`compiler/incolith_lexer/src/lib.rs`](../../compiler/incolith_lexer/src/lib.rs)
+> - Parsing: [`compiler/incolith_parse/src/error.rs`](../../compiler/incolith_parse/src/error.rs)
+> - Semantic analysis: [`compiler/incolith_sema/src/diagnostic.rs`](../../compiler/incolith_sema/src/diagnostic.rs)
+> - Code generation: [`compiler/incolith_codegen_llvm/src/error.rs`](../../compiler/incolith_codegen_llvm/src/error.rs)
 
 ---
 
@@ -21,22 +21,22 @@ This document is a reference summarizing the diagnostic codes (errors and warnin
 
 ```mermaid
 flowchart LR
-    L["kyanos_lexer<br>(E00xx)"] --> P["kyanos_parse<br>(E01xx)"]
-    P --> S["kyanos_sema<br>(E1xxx-E5xxx / W1xxx)"]
-    S --> C["kyanos_codegen_llvm<br>(E6xxx)"]
+    L["incolith_lexer<br>(E00xx)"] --> P["incolith_parse<br>(E01xx)"]
+    P --> S["incolith_sema<br>(E1xxx-E5xxx / W1xxx)"]
+    S --> C["incolith_codegen_llvm<br>(E6xxx)"]
 ```
 
 | Code Range  | Crate                 | Category                                        |
 | :---------- | :-------------------- | :---------------------------------------------- |
-| **`E00xx`** | `kyanos_lexer`        | Lexical errors                                  |
-| **`E01xx`** | `kyanos_parse`        | Syntax / parse errors                           |
-| **`E1xxx`** | `kyanos_sema`         | Name and scope resolution errors                |
-| **`E2xxx`** | `kyanos_sema`         | Type resolution, inference, and subtyping errors |
-| **`E3xxx`** | `kyanos_sema`         | Control-flow, mutability, and safety errors     |
-| **`E4xxx`** | `kyanos_sema`         | C-FFI and `unsafe` constraint errors (reserved) |
-| **`E5xxx`** | `kyanos_sema`         | Module system and compiler limit errors         |
-| **`E6xxx`** | `kyanos_codegen_llvm` | LLVM IR codegen, verification, and JIT errors   |
-| **`W1xxx`** | `kyanos_sema`         | Semantic analysis warnings                      |
+| **`E00xx`** | `incolith_lexer`        | Lexical errors                                  |
+| **`E01xx`** | `incolith_parse`        | Syntax / parse errors                           |
+| **`E1xxx`** | `incolith_sema`         | Name and scope resolution errors                |
+| **`E2xxx`** | `incolith_sema`         | Type resolution, inference, and subtyping errors |
+| **`E3xxx`** | `incolith_sema`         | Control-flow, mutability, and safety errors     |
+| **`E4xxx`** | `incolith_sema`         | C-FFI and `unsafe` constraint errors (reserved) |
+| **`E5xxx`** | `incolith_sema`         | Module system and compiler limit errors         |
+| **`E6xxx`** | `incolith_codegen_llvm` | LLVM IR codegen, verification, and JIT errors   |
+| **`W1xxx`** | `incolith_sema`         | Semantic analysis warnings                      |
 
 ### Diagnostic Levels (`Severity`)
 
@@ -51,7 +51,7 @@ Corresponds to LSP `DiagnosticSeverity` values (`1`–`4`).
 
 ---
 
-## E00xx: Lexical Errors (`kyanos_lexer`)
+## E00xx: Lexical Errors (`incolith_lexer`)
 
 All lexical errors share the unified code **`E0001`** (constant `LEX_ERROR_CODE`) and are emitted in the format `Lexical error: <message>`.
 
@@ -100,7 +100,7 @@ All lexical errors share the unified code **`E0001`** (constant `LEX_ERROR_CODE`
 
 ---
 
-## E01xx: Syntax / Parse Errors (`kyanos_parse`)
+## E01xx: Syntax / Parse Errors (`incolith_parse`)
 
 Error codes corresponding to `ParseErrorKind`. When a lexical error is reported through the parser, it retains code `E0001`.
 
@@ -155,7 +155,7 @@ Error codes corresponding to `ParseErrorKind`. When a lexical error is reported 
 
 ---
 
-## E1xxx: Name and Scope Resolution Errors (`kyanos_sema`)
+## E1xxx: Name and Scope Resolution Errors (`incolith_sema`)
 
 Name resolution and declaration validation category of `SemaErrorCode`.
 
@@ -172,7 +172,7 @@ Name resolution and declaration validation category of `SemaErrorCode`.
 
 ---
 
-## E2xxx: Type Resolution, Inference, and Subtyping Errors (`kyanos_sema`)
+## E2xxx: Type Resolution, Inference, and Subtyping Errors (`incolith_sema`)
 
 Type checking, bidirectional type inference, generics, and interface conformance category of `SemaErrorCode`.
 
@@ -194,7 +194,7 @@ Type checking, bidirectional type inference, generics, and interface conformance
 
 ---
 
-## E3xxx: Control-Flow, Mutability, and Safety Errors (`kyanos_sema`)
+## E3xxx: Control-Flow, Mutability, and Safety Errors (`incolith_sema`)
 
 Dataflow analysis, borrowing, and concurrency safety category of `SemaErrorCode`.
 
@@ -212,7 +212,7 @@ Dataflow analysis, borrowing, and concurrency safety category of `SemaErrorCode`
 
 ---
 
-## E4xxx: C-FFI and `unsafe` Constraint Errors (`kyanos_sema`)
+## E4xxx: C-FFI and `unsafe` Constraint Errors (`incolith_sema`)
 
 In the current implementation, only the error code definitions exist and none are emitted yet.
 
@@ -226,7 +226,7 @@ In the current implementation, only the error code definitions exist and none ar
 
 ---
 
-## E5xxx: Module System and Compiler Limit Errors (`kyanos_sema`)
+## E5xxx: Module System and Compiler Limit Errors (`incolith_sema`)
 
 | Code    | Identifier (`SemaErrorCode`) | Status                 | Message (Representative Format)                                | Description                                                                                                                                                     |
 | :------ | :--------------------------- | :--------------------- | :------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -237,7 +237,7 @@ In the current implementation, only the error code definitions exist and none ar
 
 ---
 
-## E6xxx: LLVM IR Codegen and JIT Execution Errors (`kyanos_codegen_llvm`)
+## E6xxx: LLVM IR Codegen and JIT Execution Errors (`incolith_codegen_llvm`)
 
 Error codes corresponding to `CodegenErrorCode`. `Display` formats them as `[E600x] <message>`.
 
@@ -251,7 +251,7 @@ Error codes corresponding to `CodegenErrorCode`. `Display` formats them as `[E60
 
 ---
 
-## W1xxx: Semantic Analysis Warnings (`kyanos_sema`)
+## W1xxx: Semantic Analysis Warnings (`incolith_sema`)
 
 | Code    | Identifier (`SemaErrorCode`) | Status                 | Message (Representative Format)                                                                                                      | Description                                                                                                                    |
 | :------ | :--------------------------- | :--------------------- | :----------------------------------------------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------- |
@@ -266,6 +266,6 @@ Key default limits associated with error codes (`E0001` / `E0107` / `E5004`).
 
 | Constant                      | Default | Crate          | Code on Exceed |
 | :---------------------------- | :-----: | :------------- | :------------- |
-| `MAX_TEMPLATE_NESTING`        |  `64`   | `kyanos_lexer` | `E0001`        |
-| `MAX_RECURSION_DEPTH`         |  `128`  | `kyanos_parse` | `E0107`        |
-| `DEFAULT_MAX_RECURSION_DEPTH` |  `256`  | `kyanos_sema`  | `E5004`        |
+| `MAX_TEMPLATE_NESTING`        |  `64`   | `incolith_lexer` | `E0001`        |
+| `MAX_RECURSION_DEPTH`         |  `128`  | `incolith_parse` | `E0107`        |
+| `DEFAULT_MAX_RECURSION_DEPTH` |  `256`  | `incolith_sema`  | `E5004`        |

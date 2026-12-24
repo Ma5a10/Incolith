@@ -6,7 +6,7 @@
 
 //! End-to-end Phase 4 MVP checkpoint tests mirroring `check_core_test.rs` value-type and function subsets.
 
-use kyanos_codegen_llvm::{compile_to_ir, CodeGenerator, CodegenErrorCode};
+use incolith_codegen_llvm::{compile_to_ir, CodeGenerator, CodegenErrorCode};
 
 use crate::analyze_source;
 
@@ -65,7 +65,7 @@ function main(): int {
     let (_sources, _fid, program, sema_out) = analyze_source(src);
     CodeGenerator::new()
         .with_jit(&program, &sema_out.model, |jit| {
-            // SAFETY: `main` (`i32()`) automatically invokes `__kyanos_module_init`, and `fib` takes `i32 -> i32`.
+            // SAFETY: `main` (`i32()`) automatically invokes `__incolith_module_init`, and `fib` takes `i32 -> i32`.
             unsafe {
                 assert_eq!(jit.call_0::<i32>("main")?, 324);
                 assert_eq!(jit.call_1::<i32, i32>("fib", 10)?, 55);

@@ -28,12 +28,12 @@ dependencies = [
 name = "compiler_tests"
 version = "0.1.0"
 dependencies = [
- "kyanos_ast",
- "kyanos_codegen_llvm",
- "kyanos_diag",
- "kyanos_lexer",
- "kyanos_parse",
- "kyanos_sema",
+ "incolith_ast",
+ "incolith_codegen_llvm",
+ "incolith_diag",
+ "incolith_lexer",
+ "incolith_parse",
+ "incolith_sema",
 ]
 
 [[package]]
@@ -41,6 +41,65 @@ name = "find-msvc-tools"
 version = "0.1.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f35b0b9b788e7109a8eb0607f5c8a13495edee3ef8e246f60f0664a7cd25b277"
+
+[[package]]
+name = "incolith_ast"
+version = "0.1.0"
+
+[[package]]
+name = "incolith_codegen_llvm"
+version = "0.1.0"
+dependencies = [
+ "incolith_ast",
+ "incolith_diag",
+ "incolith_sema",
+ "inkwell",
+]
+
+[[package]]
+name = "incolith_diag"
+version = "0.1.0"
+dependencies = [
+ "incolith_ast",
+]
+
+[[package]]
+name = "incolith_driver"
+version = "0.1.0"
+dependencies = [
+ "incolith_ast",
+ "incolith_codegen_llvm",
+ "incolith_diag",
+ "incolith_lexer",
+ "incolith_parse",
+ "incolith_sema",
+]
+
+[[package]]
+name = "incolith_lexer"
+version = "0.1.0"
+dependencies = [
+ "incolith_ast",
+ "incolith_diag",
+ "unicode-ident",
+]
+
+[[package]]
+name = "incolith_parse"
+version = "0.1.0"
+dependencies = [
+ "incolith_ast",
+ "incolith_diag",
+ "incolith_lexer",
+]
+
+[[package]]
+name = "incolith_sema"
+version = "0.1.0"
+dependencies = [
+ "incolith_ast",
+ "incolith_diag",
+]
 
 [[package]]
 name = "inkwell"
@@ -64,65 +123,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn",
-]
-
-[[package]]
-name = "kyanos_ast"
-version = "0.1.0"
-
-[[package]]
-name = "kyanos_codegen_llvm"
-version = "0.1.0"
-dependencies = [
- "inkwell",
- "kyanos_ast",
- "kyanos_diag",
- "kyanos_sema",
-]
-
-[[package]]
-name = "kyanos_diag"
-version = "0.1.0"
-dependencies = [
- "kyanos_ast",
-]
-
-[[package]]
-name = "kyanos_driver"
-version = "0.1.0"
-dependencies = [
- "kyanos_ast",
- "kyanos_codegen_llvm",
- "kyanos_diag",
- "kyanos_lexer",
- "kyanos_parse",
- "kyanos_sema",
-]
-
-[[package]]
-name = "kyanos_lexer"
-version = "0.1.0"
-dependencies = [
- "kyanos_ast",
- "kyanos_diag",
- "unicode-ident",
-]
-
-[[package]]
-name = "kyanos_parse"
-version = "0.1.0"
-dependencies = [
- "kyanos_ast",
- "kyanos_diag",
- "kyanos_lexer",
-]
-
-[[package]]
-name = "kyanos_sema"
-version = "0.1.0"
-dependencies = [
- "kyanos_ast",
- "kyanos_diag",
 ]
 
 [[package]]

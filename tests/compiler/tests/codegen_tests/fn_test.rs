@@ -4,9 +4,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Tests for Phase 2 function declarations, calls, default arguments, and `__kyanos_module_init`.
+//! Tests for Phase 2 function declarations, calls, default arguments, and `__incolith_module_init`.
 
-use kyanos_codegen_llvm::{compile_and_verify, CodeGenerator};
+use incolith_codegen_llvm::{compile_and_verify, CodeGenerator};
 
 use crate::analyze_source;
 
@@ -37,7 +37,7 @@ function read_accum(): int {
     let codegen = CodeGenerator::new();
     codegen
         .with_jit(&program, &sema_out.model, |jit| {
-            // SAFETY: Signatures match compiled Kyanos functions.
+            // SAFETY: Signatures match compiled Incolith functions.
             unsafe {
                 jit.run_module_init()?;
                 let res = jit.call_3::<i32, i32, f64, f64>("weighted_sum", 4, 6, 1.5)?;
@@ -85,10 +85,10 @@ function pong(n: int): int {
     let (_s2, _f2, prog2, sema2) = analyze_source(mutual_src);
     let out = compile_and_verify(&prog2, &sema2.model)
         .expect("mutually recursive functions should compile and verify cleanly");
-    assert!(out.ir.contains("define i32 @__ky_f4_ping(i32"));
-    assert!(out.ir.contains("define i32 @__ky_f4_pong(i32"));
-    assert!(out.ir.contains("call i32 @__ky_f4_pong"));
-    assert!(out.ir.contains("call i32 @__ky_f4_ping"));
+    assert!(out.ir.contains("define i32 @__ih_f4_ping(i32"));
+    assert!(out.ir.contains("define i32 @__ih_f4_pong(i32"));
+    assert!(out.ir.contains("call i32 @__ih_f4_pong"));
+    assert!(out.ir.contains("call i32 @__ih_f4_ping"));
 }
 
 /// Verifies default arguments: literals, globals, calls, earlier-param references, and nested safety.
@@ -135,7 +135,7 @@ function test_defaults(): int {
     let codegen = CodeGenerator::new();
     codegen
         .with_jit(&program, &sema_out.model, |jit| {
-            // SAFETY: Signatures match compiled Kyanos functions.
+            // SAFETY: Signatures match compiled Incolith functions.
             unsafe {
                 jit.run_module_init()?;
                 // compute(3) => a=3, b=6, c=6+6=12 => 3000 + 60 + 12 = 3072
@@ -177,10 +177,10 @@ function main(): int {
     let codegen = CodeGenerator::new();
     codegen
         .with_jit(&program, &sema_out.model, |jit| {
-            assert!(jit.has_symbol("__kyanos_module_init"));
-            // SAFETY: `main` and `__kyanos_module_init` match expected C-ABI signatures.
+            assert!(jit.has_symbol("__incolith_module_init"));
+            // SAFETY: `main` and `__incolith_module_init` match expected C-ABI signatures.
             unsafe {
-                // `main` invokes `__kyanos_module_init` once automatically.
+                // `main` invokes `__incolith_module_init` once automatically.
                 // FIRST = 10 (counter=10), second = 10 + 15 = 25 (counter=15), then counter += 3 => 18.
                 // Result: 10*1000 + 25*10 + 18 = 10268
                 assert_eq!(jit.call_0::<i32>("main")?, 10268);
@@ -194,19 +194,19 @@ function main(): int {
         .expect("module init auto-call and idempotency should succeed");
 }
 
-/// Verifies empty modules still emit `__kyanos_module_init` so `run_module_init()` succeeds cleanly.
+/// Verifies empty modules still emit `__incolith_module_init` so `run_module_init()` succeeds cleanly.
 #[test]
 fn test_empty_module_emits_callable_module_init() {
     let (_sources, _fid, program, sema_out) = analyze_source("");
     let codegen = CodeGenerator::new();
     codegen
         .with_jit(&program, &sema_out.model, |jit| {
-            assert!(jit.has_symbol("__kyanos_module_init"));
-            // SAFETY: `__kyanos_module_init` has signature `void()`.
+            assert!(jit.has_symbol("__incolith_module_init"));
+            // SAFETY: `__incolith_module_init` has signature `void()`.
             unsafe {
                 jit.run_module_init()?;
             }
             Ok(())
         })
-        .expect("empty module should provide callable `__kyanos_module_init`");
+        .expect("empty module should provide callable `__incolith_module_init`");
 }

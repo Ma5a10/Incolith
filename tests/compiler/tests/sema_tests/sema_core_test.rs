@@ -4,10 +4,10 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use kyanos_ast::{Program, Span};
-use kyanos_diag::{FileId, SourceMap};
-use kyanos_parse::parse;
-use kyanos_sema::{analyze, analyze_with_options, PointerWidth, SemaOptions, SemanticAnalyzer};
+use incolith_ast::{Program, Span};
+use incolith_diag::{FileId, SourceMap};
+use incolith_parse::parse;
+use incolith_sema::{analyze, analyze_with_options, PointerWidth, SemaOptions, SemanticAnalyzer};
 
 #[test]
 fn test_options_and_empty_program_analysis() {
@@ -33,7 +33,7 @@ fn test_options_and_empty_program_analysis() {
 fn test_analyze_entrypoint_with_parsed_program() {
     let mut sources = SourceMap::new();
     let src = "let x = 1;\n";
-    let fid = sources.add_file("entry.ky", src);
+    let fid = sources.add_file("entry.inh", src);
     let parsed = parse(src);
     assert!(!parsed.has_errors());
 

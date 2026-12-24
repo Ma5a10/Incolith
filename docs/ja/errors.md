@@ -1,6 +1,6 @@
-# Kyanos言語 コンパイラーエラー・警告一覧
+# Incolith言語 コンパイラーエラー・警告一覧
 
-本ドキュメントは、Kyanos コンパイラ（Stage 0）の現行実装で定義されている診断コード（エラー・警告）、出力メッセージ、および日本語での意味をまとめたリファレンスです。
+本ドキュメントは、Incolith コンパイラ（Stage 0）の現行実装で定義されている診断コード（エラー・警告）、出力メッセージ、および日本語での意味をまとめたリファレンスです。
 
 - コンパイラの診断メッセージ本体は **英語** で出力されます。
 - 表内の `<...>` は実行時に具体的な識別子・型名・トークン・値などへ置換されるプレースホルダです。
@@ -9,11 +9,11 @@
   - **予約（未発行）**: enum バリアントとして定義済みだが、現行実装ではまだ発行箇所がないコード
 
 > 正本ソース:
-> - 診断共通型: [`compiler/kyanos_diag/src/diagnostic.rs`](../../compiler/kyanos_diag/src/diagnostic.rs)
-> - 字句解析: [`compiler/kyanos_lexer/src/error.rs`](../../compiler/kyanos_lexer/src/error.rs), [`compiler/kyanos_lexer/src/lib.rs`](../../compiler/kyanos_lexer/src/lib.rs)
-> - 構文解析: [`compiler/kyanos_parse/src/error.rs`](../../compiler/kyanos_parse/src/error.rs)
-> - 意味解析: [`compiler/kyanos_sema/src/diagnostic.rs`](../../compiler/kyanos_sema/src/diagnostic.rs)
-> - コード生成: [`compiler/kyanos_codegen_llvm/src/error.rs`](../../compiler/kyanos_codegen_llvm/src/error.rs)
+> - 診断共通型: [`compiler/incolith_diag/src/diagnostic.rs`](../../compiler/incolith_diag/src/diagnostic.rs)
+> - 字句解析: [`compiler/incolith_lexer/src/error.rs`](../../compiler/incolith_lexer/src/error.rs), [`compiler/incolith_lexer/src/lib.rs`](../../compiler/incolith_lexer/src/lib.rs)
+> - 構文解析: [`compiler/incolith_parse/src/error.rs`](../../compiler/incolith_parse/src/error.rs)
+> - 意味解析: [`compiler/incolith_sema/src/diagnostic.rs`](../../compiler/incolith_sema/src/diagnostic.rs)
+> - コード生成: [`compiler/incolith_codegen_llvm/src/error.rs`](../../compiler/incolith_codegen_llvm/src/error.rs)
 
 ---
 
@@ -21,22 +21,22 @@
 
 ```mermaid
 flowchart LR
-    L["kyanos_lexer<br>(E00xx)"] --> P["kyanos_parse<br>(E01xx)"]
-    P --> S["kyanos_sema<br>(E1xxx-E5xxx / W1xxx)"]
-    S --> C["kyanos_codegen_llvm<br>(E6xxx)"]
+    L["incolith_lexer<br>(E00xx)"] --> P["incolith_parse<br>(E01xx)"]
+    P --> S["incolith_sema<br>(E1xxx-E5xxx / W1xxx)"]
+    S --> C["incolith_codegen_llvm<br>(E6xxx)"]
 ```
 
 | コード帯    | 担当クレート          | 分類                                     |
 | :---------- | :-------------------- | :--------------------------------------- |
-| **`E00xx`** | `kyanos_lexer`        | 字句解析エラー                           |
-| **`E01xx`** | `kyanos_parse`        | 構文解析エラー                           |
-| **`E1xxx`** | `kyanos_sema`         | 名前・スコープ解決エラー                 |
-| **`E2xxx`** | `kyanos_sema`         | 型解決・型推論・サブタイピングエラー     |
-| **`E3xxx`** | `kyanos_sema`         | 制御フロー・可変性・安全性エラー         |
-| **`E4xxx`** | `kyanos_sema`         | C-FFI・`unsafe` 制約エラー（予約）       |
-| **`E5xxx`** | `kyanos_sema`         | モジュールシステム・コンパイラ上限エラー |
-| **`E6xxx`** | `kyanos_codegen_llvm` | LLVM IR コード生成・検証・JIT 実行エラー |
-| **`W1xxx`** | `kyanos_sema`         | 意味解析の警告                           |
+| **`E00xx`** | `incolith_lexer`        | 字句解析エラー                           |
+| **`E01xx`** | `incolith_parse`        | 構文解析エラー                           |
+| **`E1xxx`** | `incolith_sema`         | 名前・スコープ解決エラー                 |
+| **`E2xxx`** | `incolith_sema`         | 型解決・型推論・サブタイピングエラー     |
+| **`E3xxx`** | `incolith_sema`         | 制御フロー・可変性・安全性エラー         |
+| **`E4xxx`** | `incolith_sema`         | C-FFI・`unsafe` 制約エラー（予約）       |
+| **`E5xxx`** | `incolith_sema`         | モジュールシステム・コンパイラ上限エラー |
+| **`E6xxx`** | `incolith_codegen_llvm` | LLVM IR コード生成・検証・JIT 実行エラー |
+| **`W1xxx`** | `incolith_sema`         | 意味解析の警告                           |
 
 ### 診断レベル（`Severity`）
 
@@ -51,7 +51,7 @@ LSP の `DiagnosticSeverity`（1〜4）に対応しています。
 
 ---
 
-## E00xx: 字句解析エラー（`kyanos_lexer`）
+## E00xx: 字句解析エラー（`incolith_lexer`）
 
 すべての字句解析エラーには統一コード **`E0001`**（定数 `LEX_ERROR_CODE`）が割り当てられ、診断メッセージは `Lexical error: <message>` の形式で出力されます。
 
@@ -100,7 +100,7 @@ LSP の `DiagnosticSeverity`（1〜4）に対応しています。
 
 ---
 
-## E01xx: 構文解析エラー（`kyanos_parse`）
+## E01xx: 構文解析エラー（`incolith_parse`）
 
 `ParseErrorKind` に対応するエラーコードです。字句エラーがパーサー経由で報告された場合は `E0001` を引き継ぎます。
 
@@ -155,7 +155,7 @@ LSP の `DiagnosticSeverity`（1〜4）に対応しています。
 
 ---
 
-## E1xxx: 名前・スコープ解決エラー（`kyanos_sema`）
+## E1xxx: 名前・スコープ解決エラー（`incolith_sema`）
 
 `SemaErrorCode` の名前解決・宣言検証カテゴリです。
 
@@ -172,7 +172,7 @@ LSP の `DiagnosticSeverity`（1〜4）に対応しています。
 
 ---
 
-## E2xxx: 型解決・型推論・サブタイピングエラー（`kyanos_sema`）
+## E2xxx: 型解決・型推論・サブタイピングエラー（`incolith_sema`）
 
 `SemaErrorCode` の型検査・双方向型推論・ジェネリクス・インターフェース適合性カテゴリです。
 
@@ -194,7 +194,7 @@ LSP の `DiagnosticSeverity`（1〜4）に対応しています。
 
 ---
 
-## E3xxx: 制御フロー・可変性・安全性エラー（`kyanos_sema`）
+## E3xxx: 制御フロー・可変性・安全性エラー（`incolith_sema`）
 
 `SemaErrorCode` のデータフロー解析・借用・並行安全性カテゴリです。
 
@@ -212,7 +212,7 @@ LSP の `DiagnosticSeverity`（1〜4）に対応しています。
 
 ---
 
-## E4xxx: C-FFI・`unsafe` 制約エラー（`kyanos_sema`）
+## E4xxx: C-FFI・`unsafe` 制約エラー（`incolith_sema`）
 
 現行実装ではコード定義のみ存在し、未発行です。
 
@@ -226,7 +226,7 @@ LSP の `DiagnosticSeverity`（1〜4）に対応しています。
 
 ---
 
-## E5xxx: モジュールシステム・コンパイラ上限エラー（`kyanos_sema`）
+## E5xxx: モジュールシステム・コンパイラ上限エラー（`incolith_sema`）
 
 | コード  | 識別子（`SemaErrorCode`） | ステータス     | メッセージ（代表形式）                                        | 日本語の意味                                                                                                                                   |
 | :------ | :------------------------ | :------------- | :------------------------------------------------------------ | :--------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -237,7 +237,7 @@ LSP の `DiagnosticSeverity`（1〜4）に対応しています。
 
 ---
 
-## E6xxx: LLVM IR コード生成・JIT 実行エラー（`kyanos_codegen_llvm`）
+## E6xxx: LLVM IR コード生成・JIT 実行エラー（`incolith_codegen_llvm`）
 
 `CodegenErrorCode` に対応するエラーコードです。`Display` 出力は `[E600x] <message>` の形式になります。
 
@@ -251,7 +251,7 @@ LSP の `DiagnosticSeverity`（1〜4）に対応しています。
 
 ---
 
-## W1xxx: 意味解析の警告（`kyanos_sema`）
+## W1xxx: 意味解析の警告（`incolith_sema`）
 
 | コード  | 識別子（`SemaErrorCode`） | ステータス     | メッセージ（代表形式）                                                                                                               | 日本語の意味                                                                                                             |
 | :------ | :------------------------ | :------------- | :----------------------------------------------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------- |
@@ -266,6 +266,6 @@ LSP の `DiagnosticSeverity`（1〜4）に対応しています。
 
 | 定数                          | 既定値 | クレート       | 超過時のコード |
 | :---------------------------- | :----: | :------------- | :------------- |
-| `MAX_TEMPLATE_NESTING`        |  `64`  | `kyanos_lexer` | `E0001`        |
-| `MAX_RECURSION_DEPTH`         | `128`  | `kyanos_parse` | `E0107`        |
-| `DEFAULT_MAX_RECURSION_DEPTH` | `256`  | `kyanos_sema`  | `E5004`        |
+| `MAX_TEMPLATE_NESTING`        |  `64`  | `incolith_lexer` | `E0001`        |
+| `MAX_RECURSION_DEPTH`         | `128`  | `incolith_parse` | `E0107`        |
+| `DEFAULT_MAX_RECURSION_DEPTH` | `256`  | `incolith_sema`  | `E5004`        |

@@ -1,14 +1,14 @@
-# Kyanos C-FFI 設計仕様書 (Foreign Function Interface Specification)
+# Incolith C-FFI 設計仕様書 (Foreign Function Interface Specification)
 
 ## 1. 基本方針 & 全体アーキテクチャ (Overview & Philosophy)
 
-Kyanos はシステムプログラミング言語として、既存の膨大な C/C++ 資産（OS API、ハードウェア制御、グラフィックス、DBドライバ等）とオーバーヘッドなし（ゼロコスト）で連携できることを最重要要件の一つとする。
+Incolith はシステムプログラミング言語として、既存の膨大な C/C++ 資産（OS API、ハードウェア制御、グラフィックス、DBドライバ等）とオーバーヘッドなし（ゼロコスト）で連携できることを最重要要件の一つとする。
 
 FFI は大きく分けて以下の **2大ユースケース** に分離して設計する：
 
 ```mermaid
 flowchart TB
-    subgraph Case1["【ケース1: Import】 Kyanos から C ライブラリを呼び出す"]
+    subgraph Case1["【ケース1: Import】 Incolith から C ライブラリを呼び出す"]
         direction TB
         C1_1["extern 'C' 宣言 (ブロック / 単一)"]
         C1_2["ライブラリリンク (#[link])"]
@@ -16,7 +16,7 @@ flowchart TB
         C1_4["コールバック関数ポインタ受け渡し"]
     end
 
-    subgraph Case2["【ケース2: Export】 Kyanos 関数を C / 他言語へ公開する"]
+    subgraph Case2["【ケース2: Export】 Incolith 関数を C / 他言語へ公開する"]
         direction TB
         C2_1["export extern 'C' 宣言"]
         C2_2["マングリング抑止 (#[export_name])"]
@@ -39,9 +39,9 @@ flowchart TB
 
 ---
 
-## 2. ケース1: Cライブラリの呼び出し (Import: Calling C from Kyanos)
+## 2. ケース1: Cライブラリの呼び出し (Import: Calling C from Incolith)
 
-外部の C ライブラリで定義された関数・グローバル変数を Kyanos から呼び出す機能。
+外部の C ライブラリで定義された関数・グローバル変数を Incolith から呼び出す機能。
 
 ### 2.1 宣言構文 (extern "C" ブロック & 単一宣言 & 可変長引数)
 
@@ -70,13 +70,13 @@ extern "C" function abs(x: int): int
 リンク対象の静的/動的ライブラリおよび C 側の実シンボル名を属性（Attributes）で指定する。
 
 * **`#[link(name = "...")]`**: リンクするライブラリ名を指定（`-l<name>` に相当）。ブロック全体または個別関数に付与可能。
-* **`#[link_name = "..."]`**: C 側のシンボル名と Kyanos 側の関数名が異なる場合に、C側の物理シンボル名を明示。
+* **`#[link_name = "..."]`**: C 側のシンボル名と Incolith 側の関数名が異なる場合に、C側の物理シンボル名を明示。
 
 ```typescript
 // Link against sqlite3 library
 #[link(name = "sqlite3")]
 extern "C" {
-    // Referenced as `sqliteOpen` in Kyanos, resolved to `sqlite3_open` at link time
+    // Referenced as `sqliteOpen` in Incolith, resolved to `sqlite3_open` at link time
     #[link_name = "sqlite3_open"]
     function sqliteOpen(filename: *const ubyte, ppDb: *rawptr): int
 
@@ -127,7 +127,7 @@ extern "system" {
 C 言語の関数呼び出しはメモリ境界検査がなく、任意のアドレスアクセスやヌルポインタ参照の可能性があるため、**未定義動作 (Undefined Behavior) を引き起こす可能性がある。**
 
 * **`unsafe` 必須**: 外部 `extern` 関数の呼び出しおよび外部可変グローバル変数の読み書きは、必ず `unsafe` ブロック内で行わなければならない（Rust と同様）。
-* **Safe ラッパーの推奨**: 外部 C 関数を直接露出させず、Kyanos の Safe な関数・構造体・クラスでラップして型安全な抽象化を提供する。
+* **Safe ラッパーの推奨**: 外部 C 関数を直接露出させず、Incolith の Safe な関数・構造体・クラスでラップして型安全な抽象化を提供する。
 
 ```typescript
 // Direct FFI call requires unsafe
@@ -136,7 +136,7 @@ unsafe {
     free(ptr)
 }
 
-// Recommended: Wrap in a Safe Kyanos function
+// Recommended: Wrap in a Safe Incolith function
 function safeAllocateBuffer(size: size_t): rawptr {
     if (size == 0) {
         return null
@@ -151,7 +151,7 @@ function safeAllocateBuffer(size: size_t): rawptr {
 }
 ```
 
-### 2.6 C コールバックへの Kyanos 関数ポインタ受け渡し & ORC オブジェクト寿命管理
+### 2.6 C コールバックへの Incolith 関数ポインタ受け渡し & ORC オブジェクト寿命管理
 
 C の API（例: `qsort` や OS イベントリスナー）に関数ポインタを渡す場合：
 
@@ -160,11 +160,11 @@ C の API（例: `qsort` や OS イベントリスナー）に関数ポインタ
 * **キャプチャありクロージャの禁止**:
   - 状態（環境レコード）をキャプチャするクロージャは 16 バイトの Fat Pointer（コードポインタ + 環境ポインタ）となるため、C の関数ポインタ型に渡そうとすると **コンパイルエラー** となる。
 * **ユーザーデータ（Context / Baton）と ORC オブジェクト寿命管理 (`FFI.intoRaw` / `borrowRaw` / `fromRaw`)**:
-  - C 側が `void* user_data` を受け取るコールバック API に Kyanos の `class`（ORC 管理オブジェクト）を渡す場合、単なる `obj as rawptr` の直接キャストはスコープ脱出時の即時解放（Use-After-Free）を招くため **コンパイルエラー** とする。あわせて `Object` 経由の迂回（`Object as rawptr`）および生ポインタ（`*T` / `*const T` / `rawptr`）の `Object` ボックス化／アンボックス化も C# 方式で禁止する。
-  - 代わりに、標準ライブラリ `kyanos:ffi`（`import { FFI } from "kyanos:ffi"`）の以下の 3 つの明示的ライフサイクル管理 API を使用する：
+  - C 側が `void* user_data` を受け取るコールバック API に Incolith の `class`（ORC 管理オブジェクト）を渡す場合、単なる `obj as rawptr` の直接キャストはスコープ脱出時の即時解放（Use-After-Free）を招くため **コンパイルエラー** とする。あわせて `Object` 経由の迂回（`Object as rawptr`）および生ポインタ（`*T` / `*const T` / `rawptr`）の `Object` ボックス化／アンボックス化も C# 方式で禁止する。
+  - 代わりに、標準ライブラリ `incolith:ffi`（`import { FFI } from "incolith:ffi"`）の以下の 3 つの明示的ライフサイクル管理 API を使用する：
     1. **`FFI.intoRaw(obj: T): rawptr`**: ORC の参照カウントを `+1`（保持）して自動解放を抑止し、生ポインタ `rawptr` に変換して C 側へ所有権を預ける。
     2. **`FFI.borrowRaw<T>(ptr: rawptr): T` (`unsafe`)**: C のコールバック実行中などに、参照カウントを増減させずに `rawptr` から一時的にクラス参照 `T` を復元してアクセスする。
-    3. **`FFI.fromRaw<T>(ptr: rawptr): T` (`unsafe`)**: C 側での利用完了時に呼び出し、預けていた所有権を Kyanos の ORC 管理下へ回収する（戻り値の変数がスコープを抜けた時点で参照カウントが `-1` され解放される）。
+    3. **`FFI.fromRaw<T>(ptr: rawptr): T` (`unsafe`)**: C 側での利用完了時に呼び出し、預けていた所有権を Incolith の ORC 管理下へ回収する（戻り値の変数がスコープを抜けた時点で参照カウントが `-1` され解放される）。
 
 ```typescript
 extern "C" {
@@ -223,9 +223,9 @@ function runEventLoop() {
 
 ---
 
-## 3. ケース2: Kyanos 関数の C への公開 (Export: Exposing Kyanos to C)
+## 3. ケース2: Incolith 関数の C への公開 (Export: Exposing Incolith to C)
 
-Kyanos で実装したロジックを共有ライブラリ（`.dll` / `.so` / `.dylib`）または静的ライブラリとしてビルドし、C/C++、Python、Go、Rust、C# 等の外部ホスト環境から呼び出せるようにする機能。
+Incolith で実装したロジックを共有ライブラリ（`.dll` / `.so` / `.dylib`）または静的ライブラリとしてビルドし、C/C++、Python、Go、Rust、C# 等の外部ホスト環境から呼び出せるようにする機能。
 
 ### 3.1 エクスポート構文 (export extern "C" & 可変長引数関数定義)
 
@@ -233,13 +233,13 @@ Kyanos で実装したロジックを共有ライブラリ（`.dll` / `.so` / `.
 また、C 側から可変長引数（`...`）を受け取る関数を定義する場合は、末尾の引数に組み込みの `VaList` 型（`...args: VaList`）を指定し、`unsafe` ブロック内で `args.next<T>()` を呼び出して引数を順次取得する（LLVM の `va_start` / `va_arg` / `va_end` イントリンシックに展開され、スコープ終了時に自動で `va_end` が呼ばれる）。
 
 ```typescript
-// Export as C symbol `kyanos_add`
-export extern "C" function kyanos_add(a: int, b: int): int {
+// Export as C symbol `incolith_add`
+export extern "C" function incolith_add(a: int, b: int): int {
     return a + b
 }
 
 // Export a C-compatible variadic function
-export extern "C" function kyanos_sum_ints(count: int, ...args: VaList): int {
+export extern "C" function incolith_sum_ints(count: int, ...args: VaList): int {
     let total = 0
     for (let i = 0; i < count; i += 1) {
         unsafe {
@@ -253,12 +253,12 @@ export extern "C" function kyanos_sum_ints(count: int, ...args: VaList): int {
 ### 3.2 シンボル名とマングリング抑止
 
 * **デフォルト動作**:
-  - `export extern "C"` を付与した関数は、モジュール名前空間による**名前マングリング（Name Mangling）が自動的に無効化**され、関数名がそのままシンボル名（例: `kyanos_add`）としてバイナリのエクスポートテーブルに出力される。
+  - `export extern "C"` を付与した関数は、モジュール名前空間による**名前マングリング（Name Mangling）が自動的に無効化**され、関数名がそのままシンボル名（例: `incolith_add`）としてバイナリのエクスポートテーブルに出力される。
 * **`#[export_name = "..."]`**:
   - ソースコード上の識別子とは異なる任意のシンボル名でエクスポートしたい場合に指定する。
 
 ```typescript
-// Kyanos コード内では `multiply`、C 側からは `MyLib_Multiply` として参照可能
+// Incolith コード内では `multiply`、C 側からは `MyLib_Multiply` として参照可能
 #[export_name = "MyLib_Multiply"]
 export extern "C" function multiply(a: double, b: double): double {
     return a * b
@@ -267,7 +267,7 @@ export extern "C" function multiply(a: double, b: double): double {
 
 ### 3.3 シグネチャの制約 (FFI-Safe 型チェック)
 
-C 言語には Kyanos の高度なランタイム概念（ORC管理クラス、動的配列ヘッダ、フレキシブル文字列、判別共用体など）が存在しない。
+C 言語には Incolith の高度なランタイム概念（ORC管理クラス、動的配列ヘッダ、フレキシブル文字列、判別共用体など）が存在しない。
 したがって、`export extern "C"` 関数の引数および戻り値には、**C-ABI 互換な型（FFI-Safe Types）のみ** が許可され、非互換な型を指定した場合は **コンパイルエラー** とする。
 
 | 許可される型 (FFI-Safe)           | 説明                                                                                                            |
@@ -286,7 +286,7 @@ C 言語には Kyanos の高度なランタイム概念（ORC管理クラス、�
 | **動的配列 `T[]` / `readonly T[]`**                | `length`/`capacity` ヘッダを持つ ORC 管理オブジェクトのため。`*T` / `*const T` と `size_t len` に分解して渡す                   |
 | **`Span<T>` / `ReadonlySpan<T>`**                  | 2ワードの Second-class 借用ビュー（ポインタ＋長さ）のため。`*T` / `*const T` と `size_t len` に分解して渡す                        |
 | **ディクショナリ `Map<K, V>` / `ReadonlyMap<K, V>`** | ORC 管理ハッシュマップのため。C 側には不透明ハンドル（`FFI.intoRaw`）または個別の FFI-Safe 構造体へ変換して渡す                 |
-| **引数・戻り値での固定長配列 `T[N]`**              | C言語のポインタ退化と Kyanos の値コピーの混同を防ぐため。`extern "C"` 関数の引数・戻り値では `*T` / `*const T` を使用する            |
+| **引数・戻り値での固定長配列 `T[N]`**              | C言語のポインタ退化と Incolith の値コピーの混同を防ぐため。`extern "C"` 関数の引数・戻り値では `*T` / `*const T` を使用する            |
 | **クラス (`class`)**                               | ORC参照カウンタおよび vtable を持つため。`FFI.intoRaw(obj)` で不透明ポインタ `rawptr` に変換して渡す                                 |
 | **ペイロード付き `enum` (`Result` / `Option` 等)** | タグ付き共用体のため（ただし `Option<*T>` は NULL ポインタ最適化により例外的に許可）。エラーコード整数値や出力引数ポインタで表現する |
 
@@ -313,26 +313,26 @@ export extern "C" function goodFunction(
 
 ### 3.4 ランタイム初期化 & 終了ライフサイクル (DLL / .so 連携)
 
-Kyanos のコードを実行するためには、スレッド局所 ORC ヒープや循環参照コレクタなどのランタイム基盤が準備されている必要がある。
+Incolith のコードを実行するためには、スレッド局所 ORC ヒープや循環参照コレクタなどのランタイム基盤が準備されている必要がある。
 
 1. **共有ライブラリ (.dll / .so) の自動初期化**:
-   - コンパイラは共有ライブラリ生成時、プラットフォーム標準のエントリポイント（Windows の `DllMain`、Linux/macOS の `__attribute__((constructor))`）を自動生成し、プロセスタスクロード時に Kyanos ランタイムの基本初期化を行う。
+   - コンパイラは共有ライブラリ生成時、プラットフォーム標準のエントリポイント（Windows の `DllMain`、Linux/macOS の `__attribute__((constructor))`）を自動生成し、プロセスタスクロード時に Incolith ランタイムの基本初期化を行う。
 2. **外部スレッドからの呼び出し (スレッド局所記憶 / TLS: Thread Local Storage の遅延初期化)**:
    - C 側の任意のスレッドからエクスポート関数が呼び出された場合、そのスレッドのローカル環境（ORC スレッドヒープ等のコンテキスト）が未初期化であれば、関数エントリ時に自動で遅延初期化（Lazy Initialization）される。
 3. **明示的な初期化・終了 API の提供**:
    - 埋め込み環境向けに、標準のライフサイクル制御関数が自動エクスポートされる：
      ```c
      // C 側からの呼び出し例
-     void kyanos_runtime_init(void);
-     void kyanos_runtime_shutdown(void);
+     void incolith_runtime_init(void);
+     void incolith_runtime_shutdown(void);
      ```
 
 ### 3.5 パニック/エラーの境界保護 (No-Unwind Boundary)
 
-Kyanos の関数内で回復不能なパニック（ゼロ除算、配列範囲外アクセス、明示的な `panic()`）が発生した場合：
+Incolith の関数内で回復不能なパニック（ゼロ除算、配列範囲外アクセス、明示的な `panic()`）が発生した場合：
 
 * **スタック巻き戻しの境界越え禁止**:
-  - Kyanos のパニックが C 側のスタックフレームを越えて巻き戻る（Unwind）ことは **未定義動作** となるため禁止する。
+  - Incolith のパニックが C 側のスタックフレームを越えて巻き戻る（Unwind）ことは **未定義動作** となるため禁止する。
 * **挙動**:
   - `export extern "C"` の境界でパニックが発生した場合、コンパイラが暗黙に挿入するガード節により捕捉され、標準エラー出力にエラーメッセージとスタックトレースを出力した後、安全にプロセスを即時停止（`abort()`）する。
   - エラーをホスト側に伝えたい場合は、必ず C の慣例に従い、関数の戻り値（エラーコード整数値）として処理する。
@@ -343,7 +343,7 @@ Kyanos の関数内で回復不能なパニック（ゼロ除算、配列範囲�
 
 ### 4.1 プリミティブ型対応表
 
-| C 言語の型                        | Kyanos 型          | サイズ (バイト)     | 備考                                  |
+| C 言語の型                        | Incolith 型          | サイズ (バイト)     | 備考                                  |
 | :-------------------------------- | :----------------- | :------------------ | :------------------------------------ |
 | `int8_t` / `char` (signed)        | `byte` (`i8`)      | 1                   | 符号付き 8bit 整数                    |
 | `uint8_t` / `unsigned char`       | `ubyte` (`u8`)     | 1                   | 符号なし 8bit 整数 (バイナリバッファ) |
@@ -365,7 +365,7 @@ Kyanos の関数内で回復不能なパニック（ゼロ除算、配列範囲�
 
 #### プラットフォーム依存型エイリアス (C Compatibility Types)
 
-C 言語の `long` は、Windows (LLP64: 32bit) と Linux/macOS (LP64: 64bit) でサイズが異なる。クロスプラットフォームな C バインディングを安全に記述するため、標準ライブラリ `kyanos:ffi` にて以下のエイリアスを提供する：
+C 言語の `long` は、Windows (LLP64: 32bit) と Linux/macOS (LP64: 64bit) でサイズが異なる。クロスプラットフォームな C バインディングを安全に記述するため、標準ライブラリ `incolith:ffi` にて以下のエイリアスを提供する：
 
 * `c_char`: プラットフォーム依存の `char`（`byte` または `ubyte`）
 * `c_int`: 常に C の `int`（通常 `int32`）
@@ -374,7 +374,7 @@ C 言語の `long` は、Windows (LLP64: 32bit) と Linux/macOS (LP64: 64bit) �
 
 ### 4.2 構造体 (`struct`) のメモリレイアウト・アライメント・タグなし共用体 (`#[repr(union)]`)
 
-Kyanos の値型構造体（`struct`）は、**デフォルトでターゲットプラットフォームの C-ABI 規則に従う（Standard C Layout）**。
+Incolith の値型構造体（`struct`）は、**デフォルトでターゲットプラットフォームの C-ABI 規則に従う（Standard C Layout）**。
 
 * **パディングとアライメント**:
   - フィールド宣言の順序はコンパイラによって並び替えられず、宣言通りの順序で配置される。
@@ -423,7 +423,7 @@ unsafe {
 
 * **`null` リテラル**: 生ポインタには数値の 0（NULL ポインタ）を表す `null` を直接代入・比較可能。
 * **参照外し・添字アクセス・ポインタ演算 (`unsafe` 必須)**:
-  - 通常の Kyanos コードでは生ポインタの参照外しは禁止されており、`unsafe` ブロック内でのみ以下の操作が許可される：
+  - 通常の Incolith コードでは生ポインタの参照外しは禁止されており、`unsafe` ブロック内でのみ以下の操作が許可される：
     1. **単一要素の参照外し (`*ptr`)**: ポインタが指す先の値の読み書き。
     2. **添字アクセス (`ptr[i]`)**: `*(ptr + i)` と等価。C 関数から渡された配列・バッファの先頭ポインタに対して、要素サイズ単位のオフセットで直接読み書きできる。
     3. **ポインタ加減算 (`ptr + i`, `ptr - i`)**: 要素型 `T` のサイズ（`sizeof(T)`）単位でアドレスを前後移動した新しいポインタを返す。
@@ -457,9 +457,9 @@ unsafe {
 
 ### 4.4 文字列の相互運用 (String Interop)
 
-Kyanos の `string` はフレキシブル内部表現（PEP 393風）と ORC ヒープ管理を持つため、そのままでは C 言語の `const char*`（NUL終端 UTF-8 バイト列）として扱えない。相互運用のための標準変換機構を提供する。
+Incolith の `string` はフレキシブル内部表現（PEP 393風）と ORC ヒープ管理を持つため、そのままでは C 言語の `const char*`（NUL終端 UTF-8 バイト列）として扱えない。相互運用のための標準変換機構を提供する。
 
-#### 1. Kyanos `string` から C 文字列への変換 (`.toCString(): CString`)
+#### 1. Incolith `string` から C 文字列への変換 (`.toCString(): CString`)
 * `.toCString()` は NUL終端（`\0`）が付与された UTF-8 バイト列バッファを生成し、RAII 値型ラッパー **`CString`** を返す。C 関数へ渡す生ポインタ（`*const ubyte`）は `.asPtr()` メソッドで取得する。
 * **寿命とダングリングポインタ防止規則**:
   - 変数に束縛した `let cStr = msg.toCString()` は、そのブロックスコープを抜けた際にデストラクタにより自動解放される。
@@ -467,7 +467,7 @@ Kyanos の `string` はフレキシブル内部表現（PEP 393風）と ORC ヒ
   - ただし、`let p = msg.toCString().asPtr()` のように一時オブジェクトの `.asPtr()` の結果を変数に代入・保持する記述は、文の終了と同時にダングリングポインタとなるため **コンパイルエラー** として静的に排除される。
 
 ```typescript
-let message = "Hello from Kyanos!"
+let message = "Hello from Incolith!"
 
 // Pattern A: Bound to a local variable (lives until end of block scope)
 let cStr = message.toCString()
@@ -484,8 +484,8 @@ unsafe {
 // let danglingPtr = message.toCString().asPtr()
 ```
 
-#### 2. C 文字列から Kyanos `string` への変換 (`string.fromCString`)
-* C 側から受け取った `const char*`（`*const ubyte`）を読み取り、NUL 終端までの長さを計測した上で、UTF-8 をデコードして新しい Kyanos `string`（ORC管理）をヒープ生成する。
+#### 2. C 文字列から Incolith `string` への変換 (`string.fromCString`)
+* C 側から受け取った `const char*`（`*const ubyte`）を読み取り、NUL 終端までの長さを計測した上で、UTF-8 をデコードして新しい Incolith `string`（ORC管理）をヒープ生成する。
 
 ```typescript
 extern "C" function getenv(name: *const ubyte): *const ubyte
@@ -496,7 +496,7 @@ function getEnvironmentVariable(name: string): string? {
     if (resPtr == null) {
         return None
     }
-    // Validate and copy C string to construct a new Kyanos string
+    // Validate and copy C string to construct a new Incolith string
     return Some(string.fromCString(resPtr))
 }
 ```
@@ -518,7 +518,7 @@ unsafe {
 
 ### パターン 1: `defer` による確実なリソース解放
 
-C のアロケーション（`malloc` / `free`）やハンドル解放（`fclose`）は、Kyanos の `defer` 文と組み合わせることで早期リターンやエラー時でもリークを防ぐ。
+C のアロケーション（`malloc` / `free`）やハンドル解放（`fclose`）は、Incolith の `defer` 文と組み合わせることで早期リターンやエラー時でもリークを防ぐ。
 
 ```typescript
 function processFile(path: string): Result<void, string> {
@@ -537,7 +537,7 @@ function processFile(path: string): Result<void, string> {
 
 ### パターン 2: Safe ラッパークラスと `using` 宣言 (RAII)
 
-不透明ポインタ（Handle）を Kyanos の `class` で包み、`Disposable` インターフェースを実装することで、TypeScript 5.2 準拠の `using` 宣言による自動破棄を実現する。
+不透明ポインタ（Handle）を Incolith の `class` で包み、`Disposable` インターフェースを実装することで、TypeScript 5.2 準拠の `using` 宣言による自動破棄を実現する。
 
 ```typescript
 interface Disposable {

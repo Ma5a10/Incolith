@@ -1,0 +1,10 @@
+[package]
+name = "incolith_sema"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+incolith_ast = { workspace = true }
+incolith_diag = { workspace = true }

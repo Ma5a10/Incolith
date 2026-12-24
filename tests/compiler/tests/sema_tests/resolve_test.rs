@@ -4,9 +4,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use kyanos_diag::{FileId, Severity};
-use kyanos_parse::parse;
-use kyanos_sema::{
+use incolith_diag::{FileId, Severity};
+use incolith_parse::parse;
+use incolith_sema::{
     analyze, analyze_with_options, PointerWidth, PrimitiveTy, SemaErrorCode, SemaOptions,
     SemaOutput, SymbolKind, Ty,
 };
@@ -613,29 +613,29 @@ function scale(v: Vec2, factor: int): Vec2 {
 
     // Check top-level decl resolutions (`NodeId` side-table)
     let decl_vec = match &parsed.program.elements[0] {
-        kyanos_ast::SourceElement::Decl(d) => d,
+        incolith_ast::SourceElement::Decl(d) => d,
         other => panic!("expected Decl, got {:?}", other),
     };
     let decl_fn = match &parsed.program.elements[1] {
-        kyanos_ast::SourceElement::Decl(d) => d,
+        incolith_ast::SourceElement::Decl(d) => d,
         other => panic!("expected Decl, got {:?}", other),
     };
     assert_eq!(
         out.model.resolution_of_node(mod_id, decl_vec.id),
-        Some(kyanos_sema::Resolution::Symbol(vec_sym))
+        Some(incolith_sema::Resolution::Symbol(vec_sym))
     );
     assert_eq!(
         out.model.resolution_of_node(mod_id, decl_fn.id),
-        Some(kyanos_sema::Resolution::Symbol(fn_sym))
+        Some(incolith_sema::Resolution::Symbol(fn_sym))
     );
 
     // Check type annotation `NodeId` and `Span` side-tables on function parameters/return type
-    if let kyanos_ast::DeclKind::Function(f) = &decl_fn.kind {
+    if let incolith_ast::DeclKind::Function(f) = &decl_fn.kind {
         let p0_ty_node = f.params.params[0].ty.as_ref().unwrap();
         assert_eq!(out.model.type_of_node(mod_id, p0_ty_node.id), Some(vec_ty));
         assert_eq!(
             out.model.resolution_of_node(mod_id, p0_ty_node.id),
-            Some(kyanos_sema::Resolution::Type(vec_ty))
+            Some(incolith_sema::Resolution::Type(vec_ty))
         );
 
         let p1_ty_node = f.params.params[1].ty.as_ref().unwrap();
@@ -645,11 +645,11 @@ function scale(v: Vec2, factor: int): Vec2 {
         );
         assert_eq!(
             out.model.resolution_of_node(mod_id, p1_ty_node.id),
-            Some(kyanos_sema::Resolution::Primitive(PrimitiveTy::I32))
+            Some(incolith_sema::Resolution::Primitive(PrimitiveTy::I32))
         );
 
         assert!(out.model.symbol_at_span(mod_id, f.name.span) == Some(fn_sym));
-        if let kyanos_ast::BindingTarget::Ident(p0_ident) = &f.params.params[0].target {
+        if let incolith_ast::BindingTarget::Ident(p0_ident) = &f.params.params[0].target {
             assert!(out.model.symbol_at_span(mod_id, p0_ident.span).is_some());
         }
     } else {
