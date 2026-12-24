@@ -279,7 +279,9 @@ function bump_ptr(p: *int): *int {
 }
 
 function test_single_eval(): int {
-    *bump_ptr(&target) += 5;
+    unsafe {
+        *bump_ptr(&target) += 5;
+    }
     return target * 100 + calls;
 }
 
@@ -420,9 +422,11 @@ function add_in_place(acc: &int, delta: int): void {
 }
 
 function swap_ptrs(a: *int, b: *int): void {
-    let tmp = *a;
-    *a = *b;
-    *b = tmp;
+    unsafe {
+        let tmp = *a;
+        *a = *b;
+        *b = tmp;
+    }
 }
 
 function pointer_ops(): int {

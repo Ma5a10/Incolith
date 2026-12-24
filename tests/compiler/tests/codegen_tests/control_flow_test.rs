@@ -299,13 +299,19 @@ function pick_ptr(p: *bool): *bool {
 
 function test_and_assign(init: bool, rhs: bool): int {
     let x = init;
-    let ret = (*pick_ptr(&x) &&= probe(rhs));
+    let ret = false;
+    unsafe {
+        ret = (*pick_ptr(&x) &&= probe(rhs));
+    }
     return (x ? 2 : 0) + (ret ? 1 : 0);
 }
 
 function test_or_assign(init: bool, rhs: bool): int {
     let x = init;
-    let ret = (*pick_ptr(&x) ||= probe(rhs));
+    let ret = false;
+    unsafe {
+        ret = (*pick_ptr(&x) ||= probe(rhs));
+    }
     return (x ? 2 : 0) + (ret ? 1 : 0);
 }
 "#;

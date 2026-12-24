@@ -77,6 +77,11 @@ pub(crate) fn resolve_module<'a>(
     collected: &CollectedModule,
     options: SemaOptions,
 ) -> ResolvedModule<'a> {
+    let seeded_consts: HashMap<SymbolId, Result<i128, ConstEvalError>> = model
+        .const_int_values()
+        .iter()
+        .map(|(&sym, &val)| (sym, Ok(val)))
+        .collect();
     let Some((types, symbols, prelude, module)) = model.split_mut_with_module(module_id) else {
         return ResolvedModule::default();
     };
@@ -137,7 +142,7 @@ pub(crate) fn resolve_module<'a>(
         file_id,
         root_scope,
         const_exprs: &const_exprs,
-        const_eval_cache: HashMap::new(),
+        const_eval_cache: seeded_consts,
         const_eval_stack: Vec::new(),
         type_alias_decls,
         type_alias_states: HashMap::new(),
@@ -149,6 +154,27 @@ pub(crate) fn resolve_module<'a>(
     };
 
     resolver.run(program);
+
+    // Pre-evaluate exported/top-level constant integers for cross-module array sizes and enums.
+    let mut const_syms: Vec<SymbolId> = const_exprs.keys().copied().collect();
+    const_syms.sort();
+    for sym_id in const_syms {
+        if !resolver.const_eval_cache.contains_key(&sym_id) {
+            if let Some(&init_expr) = const_exprs.get(&sym_id) {
+                let res = resolver.eval_const_int(init_expr);
+                resolver.const_eval_cache.insert(sym_id, res);
+            }
+        }
+    }
+    let newly_resolved_consts: Vec<(SymbolId, i128)> = resolver
+        .const_eval_cache
+        .iter()
+        .filter_map(|(&sym_id, res)| res.ok().map(|v| (sym_id, v)))
+        .collect();
+    for (sym_id, val) in newly_resolved_consts {
+        model.record_const_int(sym_id, val);
+    }
+
     ResolvedModule { const_exprs }
 }
 
@@ -161,6 +187,7 @@ pub(crate) fn resolve_type_in_scope(
     module: &mut ModuleSema,
     diagnostics: &mut DiagnosticBag,
     const_exprs: &HashMap<SymbolId, &Expr>,
+    global_const_int_values: &HashMap<SymbolId, i128>,
     options: SemaOptions,
     file_id: FileId,
     root_scope: ScopeId,
@@ -169,6 +196,10 @@ pub(crate) fn resolve_type_in_scope(
     owner_ctx: Option<OwnerTypeCtx>,
 ) -> TyId {
     let dummy_collected = CollectedModule::default();
+    let seeded_consts = global_const_int_values
+        .iter()
+        .map(|(&sym, &val)| (sym, Ok(val)))
+        .collect();
     let mut resolver = Resolver {
         types,
         symbols,
@@ -180,7 +211,7 @@ pub(crate) fn resolve_type_in_scope(
         file_id,
         root_scope,
         const_exprs,
-        const_eval_cache: HashMap::new(),
+        const_eval_cache: seeded_consts,
         const_eval_stack: Vec::new(),
         type_alias_decls: HashMap::new(),
         type_alias_states: HashMap::new(),
@@ -230,6 +261,7 @@ pub(crate) fn resolve_type_args_in_scope(
     module: &mut ModuleSema,
     diagnostics: &mut DiagnosticBag,
     const_exprs: &HashMap<SymbolId, &Expr>,
+    global_const_int_values: &HashMap<SymbolId, i128>,
     options: SemaOptions,
     file_id: FileId,
     root_scope: ScopeId,
@@ -241,6 +273,10 @@ pub(crate) fn resolve_type_args_in_scope(
     owner_ctx: Option<OwnerTypeCtx>,
 ) -> Vec<TyId> {
     let dummy_collected = CollectedModule::default();
+    let seeded_consts = global_const_int_values
+        .iter()
+        .map(|(&sym, &val)| (sym, Ok(val)))
+        .collect();
     let mut resolver = Resolver {
         types,
         symbols,
@@ -252,7 +288,7 @@ pub(crate) fn resolve_type_args_in_scope(
         file_id,
         root_scope,
         const_exprs,
-        const_eval_cache: HashMap::new(),
+        const_eval_cache: seeded_consts,
         const_eval_stack: Vec::new(),
         type_alias_decls: HashMap::new(),
         type_alias_states: HashMap::new(),
@@ -1093,48 +1129,15 @@ impl<'a, 'b> Resolver<'a, 'b> {
     // Stage 2.4: Signatures, Members, Enums, Variables & Exports
     // -------------------------------------------------------------------------
 
-    /// Resolves member types, function signatures, enums, variables, and local `export` lists.
+    /// Resolves member types, function signatures, enums, and top-level variable annotations.
     fn resolve_all_declarations(&mut self, program: &Program) {
-        let mut exported_names: HashMap<String, Span> = HashMap::new();
-
         for elem in &program.elements {
             match elem {
                 SourceElement::Decl(d) => self.resolve_decl(d),
                 SourceElement::Export(exp) => match &exp.kind {
                     ExportKind::Decl(d) => self.resolve_decl(d),
-                    ExportKind::Named { specifiers, source } if source.is_none() => {
-                        for spec in specifiers {
-                            let export_as = spec.alias.as_ref().unwrap_or(&spec.name);
-                            if let Some(&prev_span) = exported_names.get(export_as.as_str()) {
-                                self.diagnostics.push(diagnostic::duplicate_definition(
-                                    self.file_id,
-                                    export_as.span,
-                                    export_as.as_str(),
-                                    self.file_id,
-                                    prev_span,
-                                ));
-                            } else {
-                                exported_names
-                                    .insert(export_as.as_str().to_string(), export_as.span);
-                            }
-
-                            if let Some(sym_id) = self
-                                .symbols
-                                .lookup_local(self.root_scope, spec.name.as_str())
-                            {
-                                self.symbols.get_mut(sym_id).is_exported = true;
-                                self.module.set_span_symbol(spec.name.span, sym_id);
-                            } else {
-                                self.diagnostics.push(diagnostic::unresolved_import_export(
-                                    self.file_id,
-                                    spec.name.span,
-                                    spec.name.as_str(),
-                                ));
-                            }
-                        }
-                    }
                     ExportKind::Named { .. } | ExportKind::Default(_) => {
-                        // Re-exports (`from "..."`) and `export default` are deferred to Pass 3 / Phase 6.
+                        // Named export lists, re-exports, and `export default` are finalized by `module.rs` / Pass 3.
                     }
                 },
                 SourceElement::Stmt(stmt) => {
@@ -2720,55 +2723,90 @@ impl<'a, 'b> Resolver<'a, 'b> {
         scope: ScopeId,
         owner_ctx: Option<OwnerTypeCtx>,
     ) -> TyId {
-        if type_ref.name.parts.len() > 1 {
+        let (ident, sym_id) = if type_ref.name.parts.len() == 2 {
+            let ns_ident = &type_ref.name.parts[0];
+            let member_ident = &type_ref.name.parts[1];
+            let Some(ns_sym) = self.symbols.lookup(scope, ns_ident.as_str()) else {
+                self.diagnostics.push(diagnostic::undefined_type(
+                    self.file_id,
+                    type_ref.name.span,
+                    &type_ref.name.to_string(),
+                ));
+                return self.types.error();
+            };
+            let SymbolKind::ModuleNamespace { export_scope, .. } = self.symbols.get(ns_sym).kind
+            else {
+                self.diagnostics.push(diagnostic::undefined_type(
+                    self.file_id,
+                    type_ref.name.span,
+                    &type_ref.name.to_string(),
+                ));
+                return self.types.error();
+            };
+            self.module.set_span_symbol(ns_ident.span, ns_sym);
+            let Some(sym_id) = self
+                .symbols
+                .lookup_local(export_scope, member_ident.as_str())
+            else {
+                self.diagnostics.push(diagnostic::undefined_type(
+                    self.file_id,
+                    type_ref.name.span,
+                    &type_ref.name.to_string(),
+                ));
+                return self.types.error();
+            };
+            (member_ident, Some(sym_id))
+        } else if type_ref.name.parts.len() > 2 {
             self.diagnostics.push(diagnostic::undefined_type(
                 self.file_id,
                 type_ref.name.span,
                 &type_ref.name.to_string(),
             ));
             return self.types.error();
-        }
-
-        let ident = &type_ref.name.parts[0];
-        let name = ident.as_str();
-
-        if name == "Self" {
-            if let Some(ctx) = owner_ctx {
-                if let Some(args) = &type_ref.type_arguments {
-                    self.diagnostics.push(diagnostic::generic_argument_error(
-                        self.file_id,
-                        args.span,
-                        "`Self` does not accept generic type arguments",
-                    ));
-                }
-                return if ctx.is_interface {
-                    self.types.self_type()
+        } else {
+            let ident = &type_ref.name.parts[0];
+            if ident.as_str() == "Self" {
+                if let Some(ctx) = owner_ctx {
+                    if let Some(args) = &type_ref.type_arguments {
+                        self.diagnostics.push(diagnostic::generic_argument_error(
+                            self.file_id,
+                            args.span,
+                            "`Self` does not accept generic type arguments",
+                        ));
+                    }
+                    return if ctx.is_interface {
+                        self.types.self_type()
+                    } else {
+                        ctx.self_ty
+                    };
                 } else {
-                    ctx.self_ty
-                };
-            } else {
-                self.diagnostics.push(diagnostic::invalid_self_or_super(
-                    self.file_id,
-                    type_ref.span,
-                    "`Self` type can only be used inside a `class`, `struct`, `interface`, or `enum`",
-                ));
-                return self.types.error();
-            }
-        }
-
-        let Some(sym_id) = self.symbols.lookup(scope, name) else {
-            if let Some(prim) = PrimitiveTy::from_name(name) {
-                if let Some(args) = &type_ref.type_arguments {
-                    self.diagnostics.push(diagnostic::generic_argument_error(
+                    self.diagnostics.push(diagnostic::invalid_self_or_super(
                         self.file_id,
-                        args.span,
-                        format!(
-                            "Primitive type `{}` does not accept generic type arguments",
-                            prim.canonical_name()
-                        ),
+                        type_ref.span,
+                        "`Self` type can only be used inside a `class`, `struct`, `interface`, or `enum`",
                     ));
+                    return self.types.error();
                 }
-                return self.types.primitive(prim);
+            }
+            (ident, self.symbols.lookup(scope, ident.as_str()))
+        };
+
+        let name = ident.as_str();
+        let Some(sym_id) = sym_id else {
+            if type_ref.name.parts.len() == 1 {
+                if let Some(prim) = PrimitiveTy::from_name(name) {
+                    if let Some(args) = &type_ref.type_arguments {
+                        self.diagnostics.push(diagnostic::generic_argument_error(
+                            self.file_id,
+                            args.span,
+                            format!(
+                                "Primitive type `{}` does not accept generic type arguments",
+                                prim.canonical_name()
+                            ),
+                        ));
+                    }
+                    return self.types.primitive(prim);
+                }
             }
             self.diagnostics
                 .push(diagnostic::undefined_type(self.file_id, ident.span, name));
@@ -4127,6 +4165,31 @@ pub(crate) fn eval_const_int_in_scope<'a>(
             stack.pop();
             cache.insert(sym_id, res);
             res
+        }
+        ExprKind::Member {
+            target,
+            property: incolith_ast::MemberProperty::Ident(member_ident),
+            is_optional: false,
+        } => {
+            let ExprKind::Ident(ns_ident) = &target.kind else {
+                return Err(ConstEvalError::NonConstant);
+            };
+            let ns_sym = if local_const_exprs.is_some() {
+                symbols.lookup(scope, ns_ident.as_str())
+            } else {
+                symbols.lookup_local(scope, ns_ident.as_str())
+            }
+            .ok_or(ConstEvalError::NonConstant)?;
+            let SymbolKind::ModuleNamespace { export_scope, .. } = symbols.get(ns_sym).kind else {
+                return Err(ConstEvalError::NonConstant);
+            };
+            let sym_id = symbols
+                .lookup_local(export_scope, member_ident.as_str())
+                .ok_or(ConstEvalError::NonConstant)?;
+            cache
+                .get(&sym_id)
+                .copied()
+                .ok_or(ConstEvalError::NonConstant)?
         }
         _ => Err(ConstEvalError::NonConstant),
     }

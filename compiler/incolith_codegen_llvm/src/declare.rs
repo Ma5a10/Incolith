@@ -6,12 +6,12 @@
 
 //! Pass 1 LLVM declaration pass for module init helpers, functions, and globals.
 
-use inkwell::module::Linkage;
 use incolith_ast::{
     Attribute, AttributeInput, BindingTarget, Decl, DeclKind, ExprKind, FunctionDecl, Parameter,
     SourceElement, StmtKind, StructDecl, StructMember, VariableStmt,
 };
 use incolith_sema::{Resolution, Ty};
+use inkwell::module::Linkage;
 
 use crate::context::{CodegenCtx, GlobalSlot};
 use crate::error::CodegenError;
@@ -54,12 +54,7 @@ pub(crate) fn declare_module<'ctx, 'a>(ctx: &mut CodegenCtx<'ctx, 'a>) -> Result
                         stmt.span,
                     ));
                 }
-                StmtKind::Unsafe(_) => {
-                    return Err(CodegenError::unsupported(
-                        "`unsafe` blocks are not supported in codegen MVP",
-                        stmt.span,
-                    ));
-                }
+                StmtKind::Unsafe(_) => {}
                 StmtKind::Switch(_) => {
                     return Err(CodegenError::unsupported(
                         "`switch` statements are not supported in codegen MVP",

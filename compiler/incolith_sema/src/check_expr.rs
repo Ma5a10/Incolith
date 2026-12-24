@@ -45,6 +45,7 @@ enum MemberAccessOutcome {
     AnonField { idx: usize, ty: TyId },
     AnonMethod { idx: usize, ty: TyId },
     MapKey { val_ty: TyId },
+    NamespaceMember(SymbolId),
 }
 
 enum CallArgExpect {
@@ -254,6 +255,22 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             } => {
                 let found = self.check_spawn(expr, target, Some(expected));
                 self.record_node_type(expr.id, found)
+            }
+            ExprKind::Unsafe(block) => {
+                let found = self.check_unsafe_expr(block, Some(expected));
+                self.record_node_type(expr.id, found);
+                self.state.infer.check_assignable(
+                    self.types,
+                    self.symbols,
+                    self.prelude,
+                    self.diagnostics,
+                    self.file_id,
+                    self.options.pointer_width,
+                    found,
+                    expected,
+                    expr.span,
+                );
+                self.state.infer.resolve_shallow(self.types, found)
             }
             ExprKind::Literal(lit) => match &lit.kind {
                 LiteralKind::Integer(int_lit) => {
@@ -589,13 +606,12 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 args.as_deref(),
                 None,
             ),
-            ExprKind::Unsafe(block) => {
-                self.check_block_stmts(block, true);
-                self.types.void()
-            }
+            ExprKind::Unsafe(block) => self.check_unsafe_expr(block, None),
             ExprKind::Switch { target, arms } => self.check_switch_expr(expr, target, arms, None),
-            // Phase 5+ constructs: skip silently with `Ty::Error` so no false diagnostics appear.
-            ExprKind::PredefinedTypeMember { .. } | ExprKind::Error => self.types.error(),
+            ExprKind::PredefinedTypeMember { ty, member } => {
+                self.synth_predefined_type_member(expr, *ty, member)
+            }
+            ExprKind::Error => self.types.error(),
         };
 
         self.record_node_type(expr.id, ty)
@@ -722,6 +738,18 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 ));
                 self.types.error()
             }
+            SymbolKind::ModuleNamespace { .. } => {
+                if record_resolution {
+                    self.module
+                        .set_resolution(node_id, Resolution::Symbol(sym_id));
+                }
+                self.diagnostics.push(diagnostic::invalid_cast_or_operator(
+                    self.file_id,
+                    span,
+                    format!("Module namespace `{}` cannot be used as a value", name),
+                ));
+                self.types.error()
+            }
             _ => {
                 if record_resolution {
                     self.module
@@ -821,6 +849,14 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 }
                 match self.types.get(resolved) {
                     Ty::Pointer { elem, .. } | Ty::Reference { elem, .. } => *elem,
+                    Ty::Primitive(PrimitiveTy::Rawptr) => {
+                        self.diagnostics.push(diagnostic::invalid_cast_or_operator(
+                            self.file_id,
+                            expr.span,
+                            "Cannot dereference `rawptr`; cast to a concrete pointer type (e.g. `*int`) first",
+                        ));
+                        self.types.error()
+                    }
                     _ => {
                         let found = self.types.format_ty(resolved, self.symbols);
                         self.diagnostics.push(diagnostic::invalid_cast_or_operator(
@@ -1367,6 +1403,17 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         let target_ty = self.synth_expr(target);
         self.state.suppress_flow_narrowing = prev_suppress;
 
+        // Taking a direct reference/address of a field inside a `#[repr(packed)]` struct is UB.
+        if self.is_packed_struct_field_place(target) {
+            self.diagnostics
+                .push(diagnostic::invalid_extern_or_attribute(
+                    self.file_id,
+                    target.span,
+                    "Cannot take reference or address of a field in a `#[repr(packed)]` struct",
+                ));
+            return self.record_node_type(expr.id, self.types.error());
+        }
+
         let mut_res = self.check_addressable_lvalue(target);
         let is_mutable = match mut_res {
             Ok(m) => m,
@@ -1448,6 +1495,38 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 if self.types.is_error(l) || self.types.is_error(r) {
                     return self.types.error();
                 }
+                if l == self.types.rawptr() || r == self.types.rawptr() {
+                    self.diagnostics.push(diagnostic::invalid_cast_or_operator(
+                        self.file_id,
+                        expr.span,
+                        "Cannot perform pointer arithmetic on `rawptr`; cast to a concrete pointer type first",
+                    ));
+                    return self.types.error();
+                }
+                if matches!(self.types.get(l), Ty::Pointer { .. }) {
+                    let _ = self.state.infer.require_integer(
+                        self.types,
+                        self.symbols,
+                        self.diagnostics,
+                        self.file_id,
+                        r,
+                        right.span,
+                        "+",
+                    );
+                    return l;
+                }
+                if matches!(self.types.get(r), Ty::Pointer { .. }) {
+                    let _ = self.state.infer.require_integer(
+                        self.types,
+                        self.symbols,
+                        self.diagnostics,
+                        self.file_id,
+                        l,
+                        left.span,
+                        "+",
+                    );
+                    return r;
+                }
                 if l == self.types.string() || r == self.types.string() {
                     if l == self.types.string() && r == self.types.string() {
                         return self.types.string();
@@ -1462,7 +1541,59 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 }
                 self.unify_numeric_binary(expr.span, l, r, "+")
             }
-            BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem | BinaryOp::Pow => {
+            BinaryOp::Sub => {
+                let l_raw = self.synth_expr(left);
+                let r_raw = self.synth_expr(right);
+                let l = self.state.infer.resolve_shallow(self.types, l_raw);
+                let r = self.state.infer.resolve_shallow(self.types, r_raw);
+                if self.types.is_error(l) || self.types.is_error(r) {
+                    return self.types.error();
+                }
+                if l == self.types.rawptr() || r == self.types.rawptr() {
+                    self.diagnostics.push(diagnostic::invalid_cast_or_operator(
+                        self.file_id,
+                        expr.span,
+                        "Cannot perform pointer arithmetic on `rawptr`; cast to a concrete pointer type first",
+                    ));
+                    return self.types.error();
+                }
+                if let Ty::Pointer { elem: l_elem, .. } = self.types.get(l).clone() {
+                    if let Ty::Pointer { elem: r_elem, .. } = self.types.get(r).clone() {
+                        if l_elem != r_elem {
+                            let l_str = self.types.format_ty(l, self.symbols);
+                            let r_str = self.types.format_ty(r, self.symbols);
+                            self.diagnostics.push(diagnostic::type_mismatch(
+                                self.file_id,
+                                expr.span,
+                                &l_str,
+                                &r_str,
+                            ));
+                            return self.types.error();
+                        }
+                        return self.types.isize();
+                    }
+                    let _ = self.state.infer.require_integer(
+                        self.types,
+                        self.symbols,
+                        self.diagnostics,
+                        self.file_id,
+                        r,
+                        right.span,
+                        "-",
+                    );
+                    return l;
+                }
+                if matches!(self.types.get(r), Ty::Pointer { .. }) {
+                    self.diagnostics.push(diagnostic::invalid_cast_or_operator(
+                        self.file_id,
+                        expr.span,
+                        "Cannot subtract a pointer from a non-pointer value",
+                    ));
+                    return self.types.error();
+                }
+                self.unify_numeric_binary(expr.span, l, r, "-")
+            }
+            BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem | BinaryOp::Pow => {
                 let l = self.synth_expr(left);
                 let r = self.synth_expr(right);
                 self.unify_numeric_binary(expr.span, l, r, op.as_str())
@@ -1519,27 +1650,41 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 let l_res = self.state.infer.resolve_shallow(self.types, l);
                 let r_res = self.state.infer.resolve_shallow(self.types, r);
                 if !self.types.is_error(l_res) && !self.types.is_error(r_res) {
-                    let l_ok =
-                        matches!(
+                    let ptr_cmp_ok = match (self.types.get(l_res), self.types.get(r_res)) {
+                        (Ty::Pointer { elem: a, .. }, Ty::Pointer { elem: b, .. }) => a == b,
+                        (
+                            Ty::Primitive(PrimitiveTy::Rawptr),
+                            Ty::Primitive(PrimitiveTy::Rawptr),
+                        ) => true,
+                        _ => false,
+                    };
+                    if !ptr_cmp_ok {
+                        let l_ok = matches!(
                             self.types.get(l_res),
                             Ty::Primitive(p) if p.is_numeric() || *p == PrimitiveTy::Char
-                        ) || matches!(self.types.get(l_res), Ty::IntLiteral(_) | Ty::TypeVar(_));
-                    let r_ok =
-                        matches!(
+                        ) || matches!(
+                            self.types.get(l_res),
+                            Ty::IntLiteral(_) | Ty::TypeVar(_)
+                        );
+                        let r_ok = matches!(
                             self.types.get(r_res),
                             Ty::Primitive(p) if p.is_numeric() || *p == PrimitiveTy::Char
-                        ) || matches!(self.types.get(r_res), Ty::IntLiteral(_) | Ty::TypeVar(_));
-                    if !l_ok || !r_ok {
-                        self.diagnostics.push(diagnostic::invalid_cast_or_operator(
-                            self.file_id,
-                            expr.span,
-                            format!(
-                                "Relational operator `{}` requires numeric or `char` operands",
-                                op.as_str()
-                            ),
-                        ));
-                    } else {
-                        let _ = self.unify_resolved_pair(expr.span, l_res, r_res);
+                        ) || matches!(
+                            self.types.get(r_res),
+                            Ty::IntLiteral(_) | Ty::TypeVar(_)
+                        );
+                        if !l_ok || !r_ok {
+                            self.diagnostics.push(diagnostic::invalid_cast_or_operator(
+                                self.file_id,
+                                expr.span,
+                                format!(
+                                    "Relational operator `{}` requires numeric, `char`, or matching pointer operands",
+                                    op.as_str()
+                                ),
+                            ));
+                        } else {
+                            let _ = self.unify_resolved_pair(expr.span, l_res, r_res);
+                        }
                     }
                 }
                 self.types.bool()
@@ -1872,7 +2017,25 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             match bin_op {
                 BinaryOp::Add => {
                     let lhs_res = self.state.infer.resolve_shallow(self.types, lhs_ty);
-                    if lhs_res == self.types.string() {
+                    if lhs_res == self.types.rawptr() {
+                        self.diagnostics.push(diagnostic::invalid_cast_or_operator(
+                            self.file_id,
+                            expr.span,
+                            "Cannot perform pointer arithmetic on `rawptr`; cast to a concrete pointer type first",
+                        ));
+                        self.synth_expr(value);
+                    } else if matches!(self.types.get(lhs_res), Ty::Pointer { .. }) {
+                        let rhs_ty = self.synth_expr(value);
+                        let _ = self.state.infer.require_integer(
+                            self.types,
+                            self.symbols,
+                            self.diagnostics,
+                            self.file_id,
+                            rhs_ty,
+                            value.span,
+                            op.as_str(),
+                        );
+                    } else if lhs_res == self.types.string() {
                         self.check_expr(value, lhs_res);
                     } else if !self.types.is_error(lhs_res) {
                         let rhs_ty = self.synth_expr(value);
@@ -1895,7 +2058,45 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                         self.synth_expr(value);
                     }
                 }
-                BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem | BinaryOp::Pow => {
+                BinaryOp::Sub => {
+                    let lhs_res = self.state.infer.resolve_shallow(self.types, lhs_ty);
+                    if lhs_res == self.types.rawptr() {
+                        self.diagnostics.push(diagnostic::invalid_cast_or_operator(
+                            self.file_id,
+                            expr.span,
+                            "Cannot perform pointer arithmetic on `rawptr`; cast to a concrete pointer type first",
+                        ));
+                        self.synth_expr(value);
+                    } else if matches!(self.types.get(lhs_res), Ty::Pointer { .. }) {
+                        let rhs_ty = self.synth_expr(value);
+                        let _ = self.state.infer.require_integer(
+                            self.types,
+                            self.symbols,
+                            self.diagnostics,
+                            self.file_id,
+                            rhs_ty,
+                            value.span,
+                            op.as_str(),
+                        );
+                    } else {
+                        let rhs_ty = self.synth_expr(value);
+                        let res = self.unify_numeric_binary(expr.span, lhs_ty, rhs_ty, op.as_str());
+                        if !self.types.is_error(res) {
+                            self.state.infer.check_assignable(
+                                self.types,
+                                self.symbols,
+                                self.prelude,
+                                self.diagnostics,
+                                self.file_id,
+                                self.options.pointer_width,
+                                res,
+                                lhs_ty,
+                                expr.span,
+                            );
+                        }
+                    }
+                }
+                BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem | BinaryOp::Pow => {
                     let rhs_ty = self.synth_expr(value);
                     let res = self.unify_numeric_binary(expr.span, lhs_ty, rhs_ty, op.as_str());
                     if !self.types.is_error(res) {
@@ -2117,6 +2318,18 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                     self.module.set_resolution(inner.id, Resolution::MapKey);
                     self.record_node_type(inner.id, val_ty)
                 }
+                Some(MemberAccessOutcome::NamespaceMember(sym_id)) => {
+                    let prop_name = member_prop_name(property);
+                    let ty = self.resolve_value_symbol_ty(
+                        inner.id,
+                        sym_id,
+                        property.span(),
+                        prop_name,
+                        true,
+                        None,
+                    );
+                    self.record_node_type(inner.id, ty)
+                }
                 None => self.record_node_type(inner.id, self.types.error()),
             },
             ExprKind::Index {
@@ -2198,30 +2411,38 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 }
             }
             ExprKind::Ident(_) => match self.module.resolution(expr.id) {
-                Some(Resolution::Symbol(sym_id)) => match &self.symbols.get(sym_id).kind {
-                    SymbolKind::Variable { binding, .. } => match binding {
-                        BindingKind::Const => Ok(false),
-                        BindingKind::Using => {
-                            if is_root {
-                                Err(LvalueError::Immutable(
-                                    "Cannot assign to or mutate an immutable `using` resource binding",
-                                ))
-                            } else {
-                                Err(LvalueError::Immutable(
-                                    "Cannot mutate a field or element of an immutable `using` value",
-                                ))
+                Some(Resolution::Symbol(sym_id)) => {
+                    if self.module.is_imported_binding(sym_id) {
+                        return Ok(false);
+                    }
+                    match &self.symbols.get(sym_id).kind {
+                        SymbolKind::Variable { binding, .. } => match binding {
+                            BindingKind::Const => Ok(false),
+                            BindingKind::Using => {
+                                if is_root {
+                                    Err(LvalueError::Immutable(
+                                        "Cannot assign to or mutate an immutable `using` resource binding",
+                                    ))
+                                } else {
+                                    Err(LvalueError::Immutable(
+                                        "Cannot mutate a field or element of an immutable `using` value",
+                                    ))
+                                }
                             }
-                        }
-                        BindingKind::Let | BindingKind::Param | BindingKind::RestParam => {
-                            let is_const_ref = self.symbols.get(sym_id).ty.is_some_and(|ty| {
-                                matches!(self.types.get(ty), Ty::Reference { is_const: true, .. })
-                            });
-                            Ok(!is_const_ref)
-                        }
-                    },
-                    SymbolKind::ExternVar { is_const, .. } => Ok(!*is_const),
-                    _ => Err(LvalueError::NotAssignable),
-                },
+                            BindingKind::Let | BindingKind::Param | BindingKind::RestParam => {
+                                let is_const_ref = self.symbols.get(sym_id).ty.is_some_and(|ty| {
+                                    matches!(
+                                        self.types.get(ty),
+                                        Ty::Reference { is_const: true, .. }
+                                    )
+                                });
+                                Ok(!is_const_ref)
+                            }
+                        },
+                        SymbolKind::ExternVar { is_const, .. } => Ok(!*is_const),
+                        _ => Err(LvalueError::NotAssignable),
+                    }
+                }
                 Some(Resolution::EnumVariant(_)) => Err(LvalueError::NotAssignable),
                 Some(Resolution::Error) | None => Ok(true),
                 _ => Err(LvalueError::NotAssignable),
@@ -2231,6 +2452,28 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 is_optional: false,
                 ..
             } => {
+                // Imported namespace bindings (`Ns.counter`, `Ns.pt`) are read-only in importers.
+                let is_module_ns = matches!(
+                    self.module.resolution(recv.id),
+                    Some(Resolution::Symbol(sym_id))
+                        if matches!(
+                            self.symbols.get(sym_id).kind,
+                            SymbolKind::ModuleNamespace { .. }
+                        )
+                );
+                if is_module_ns {
+                    return match self.module.resolution(expr.id) {
+                        Some(Resolution::Symbol(sym_id))
+                            if matches!(
+                                self.symbols.get(sym_id).kind,
+                                SymbolKind::Variable { .. } | SymbolKind::ExternVar { .. }
+                            ) =>
+                        {
+                            Ok(false)
+                        }
+                        _ => Err(LvalueError::NotAssignable),
+                    };
+                }
                 // Static member target (`Type.staticField`).
                 let is_static_type_ns = matches!(recv.kind, ExprKind::Ident(_))
                     && matches!(
@@ -2678,7 +2921,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         );
     }
 
-    /// Resolves and checks a member access `target.property` (static, enum, nominal, anonymous struct, or map key).
+    /// Resolves and checks a member access `target.property` (static, enum, namespace, nominal, anonymous struct, or map key).
     fn check_member(
         &mut self,
         expr: &'ast Expr,
@@ -2686,51 +2929,45 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         property: &MemberProperty,
         expected: Option<TyId>,
     ) -> TyId {
-        // Handle `Enum.UnitVariant` with optional contextual inference before general static lookup.
-        if let ExprKind::Ident(enum_id_ast) = &target.kind {
-            if self
-                .check_forbidden_default_param_ident(enum_id_ast)
-                .is_none()
-            {
-                if let Some(enum_sym) = self
-                    .symbols
-                    .lookup(self.state.current_scope, enum_id_ast.as_str())
+        // Handle `Enum.UnitVariant` and `Ns.Enum.UnitVariant` with optional contextual inference.
+        if let Some(target_info) = self.try_lookup_enum_namespace_expr(target) {
+            let v_name = member_prop_name(property);
+            if let Some(v_sym) = self.symbols.lookup_member(target_info.enum_sym, v_name) {
+                if let SymbolKind::EnumVariant { payload_types, .. } =
+                    self.symbols.get(v_sym).kind.clone()
                 {
-                    if matches!(self.symbols.get(enum_sym).kind, SymbolKind::Enum { .. }) {
-                        let v_name = member_prop_name(property);
-                        if let Some(v_sym) = self.symbols.lookup_member(enum_sym, v_name) {
-                            if let SymbolKind::EnumVariant { payload_types, .. } =
-                                self.symbols.get(v_sym).kind.clone()
-                            {
-                                self.module
-                                    .set_resolution(target.id, Resolution::Symbol(enum_sym));
-                                self.module.set_span_symbol(enum_id_ast.span, enum_sym);
-                                self.module
-                                    .set_resolution(expr.id, Resolution::EnumVariant(v_sym));
-                                self.module.set_span_symbol(property.span(), v_sym);
-                                if !payload_types.is_empty() {
-                                    self.diagnostics.push(diagnostic::argument_count_mismatch(
-                                        self.file_id,
-                                        expr.span,
-                                        format!(
-                                            "Enum variant `{}.{}` requires {} argument(s)",
-                                            enum_id_ast.as_str(),
-                                            v_name,
-                                            payload_types.len()
-                                        ),
-                                    ));
-                                    let err_ty = self.types.error();
-                                    self.record_node_type(target.id, err_ty);
-                                    return err_ty;
-                                }
-                                let inst_ty = self.instantiate_enum_variant(
-                                    expr.id, v_sym, None, expected, expr.span,
-                                );
-                                self.record_node_type(target.id, inst_ty);
-                                return inst_ty;
-                            }
-                        }
+                    if let Some((ns_expr, ns_id, ns_sym)) = target_info.ns_info {
+                        self.module
+                            .set_resolution(ns_expr.id, Resolution::Symbol(ns_sym));
+                        self.module.set_span_symbol(ns_id.span, ns_sym);
                     }
+                    self.module
+                        .set_resolution(target.id, Resolution::Symbol(target_info.enum_sym));
+                    if let Some(enum_span) = last_ident_or_member_span(target) {
+                        self.module.set_span_symbol(enum_span, target_info.enum_sym);
+                    }
+                    self.module
+                        .set_resolution(expr.id, Resolution::EnumVariant(v_sym));
+                    self.module.set_span_symbol(property.span(), v_sym);
+                    if !payload_types.is_empty() {
+                        self.diagnostics.push(diagnostic::argument_count_mismatch(
+                            self.file_id,
+                            expr.span,
+                            format!(
+                                "Enum variant `{}.{}` requires {} argument(s)",
+                                target_info.enum_label,
+                                v_name,
+                                payload_types.len()
+                            ),
+                        ));
+                        let err_ty = self.types.error();
+                        self.record_node_type(target.id, err_ty);
+                        return err_ty;
+                    }
+                    let inst_ty =
+                        self.instantiate_enum_variant(expr.id, v_sym, None, expected, expr.span);
+                    self.record_node_type(target.id, inst_ty);
+                    return inst_ty;
                 }
             }
         }
@@ -2768,6 +3005,17 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             Some(MemberAccessOutcome::MapKey { val_ty }) => {
                 self.module.set_resolution(expr.id, Resolution::MapKey);
                 self.prelude.option_ty(self.types, val_ty)
+            }
+            Some(MemberAccessOutcome::NamespaceMember(sym_id)) => {
+                let prop_name = member_prop_name(property);
+                self.resolve_value_symbol_ty(
+                    expr.id,
+                    sym_id,
+                    property.span(),
+                    prop_name,
+                    true,
+                    expected,
+                )
             }
             None => self.types.error(),
         }
@@ -2959,12 +3207,31 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             }));
         }
 
-        // Static / Enum variant access `TypeName.member`.
+        // Static / Enum variant / ModuleNamespace access `TypeName.member`, `Ns.member`, or `Ns.TypeName.member`.
         if let ExprKind::Ident(id) = &target.kind {
             if self.check_forbidden_default_param_ident(id).is_some() {
                 return None;
             }
             if let Some(sym_id) = self.symbols.lookup(self.state.current_scope, id.as_str()) {
+                if let SymbolKind::ModuleNamespace { export_scope, .. } =
+                    self.symbols.get(sym_id).kind
+                {
+                    self.module
+                        .set_resolution(target.id, Resolution::Symbol(sym_id));
+                    self.module.set_span_symbol(id.span, sym_id);
+                    let Some(member_sym) = self.symbols.lookup_local(export_scope, prop_name)
+                    else {
+                        self.diagnostics.push(diagnostic::undefined_member(
+                            self.file_id,
+                            property.span(),
+                            id.as_str(),
+                            prop_name,
+                        ));
+                        return None;
+                    };
+                    self.module.set_span_symbol(property.span(), member_sym);
+                    return Some(MemberAccessOutcome::NamespaceMember(member_sym));
+                }
                 let is_type_ns = matches!(
                     self.symbols.get(sym_id).kind,
                     SymbolKind::Struct { .. } | SymbolKind::Class { .. } | SymbolKind::Enum { .. }
@@ -3026,6 +3293,100 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                         recv_ty: None,
                         is_super_or_static: true,
                     }));
+                }
+            }
+        } else if let ExprKind::Member {
+            target: ns_expr,
+            property: MemberProperty::Ident(type_ident),
+            is_optional: false,
+        } = &target.kind
+        {
+            if let ExprKind::Ident(ns_ident) = &ns_expr.kind {
+                if self.check_forbidden_default_param_ident(ns_ident).is_none() {
+                    if let Some(ns_sym) = self
+                        .symbols
+                        .lookup(self.state.current_scope, ns_ident.as_str())
+                    {
+                        if let SymbolKind::ModuleNamespace { export_scope, .. } =
+                            self.symbols.get(ns_sym).kind
+                        {
+                            if let Some(type_sym) =
+                                self.symbols.lookup_local(export_scope, type_ident.as_str())
+                            {
+                                let is_type_ns = matches!(
+                                    self.symbols.get(type_sym).kind,
+                                    SymbolKind::Struct { .. }
+                                        | SymbolKind::Class { .. }
+                                        | SymbolKind::Enum { .. }
+                                );
+                                if is_type_ns {
+                                    self.module
+                                        .set_resolution(ns_expr.id, Resolution::Symbol(ns_sym));
+                                    self.module.set_span_symbol(ns_ident.span, ns_sym);
+                                    self.module
+                                        .set_resolution(target.id, Resolution::Symbol(type_sym));
+                                    self.module.set_span_symbol(type_ident.span, type_sym);
+                                    let type_ty = self
+                                        .symbols
+                                        .get(type_sym)
+                                        .ty
+                                        .unwrap_or_else(|| self.types.error());
+                                    self.record_node_type(target.id, type_ty);
+                                    let type_label =
+                                        format!("{}.{}", ns_ident.as_str(), type_ident.as_str());
+                                    let Some(found) = subtype::lookup_static_member(
+                                        self.types,
+                                        self.symbols,
+                                        type_sym,
+                                        &[],
+                                        prop_name,
+                                    ) else {
+                                        self.diagnostics.push(diagnostic::undefined_member(
+                                            self.file_id,
+                                            property.span(),
+                                            &type_label,
+                                            prop_name,
+                                        ));
+                                        return None;
+                                    };
+                                    if !found.is_static {
+                                        self.diagnostics.push(
+                                            diagnostic::invalid_cast_or_operator(
+                                                self.file_id,
+                                                expr.span,
+                                                format!(
+                                                    "Cannot access instance member `{}` directly on type `{}`",
+                                                    prop_name, type_label
+                                                ),
+                                            ),
+                                        );
+                                        return None;
+                                    }
+                                    self.module.set_span_symbol(property.span(), found.symbol);
+                                    if !matches!(
+                                        self.symbols.get(found.symbol).kind,
+                                        SymbolKind::Accessor { .. }
+                                    ) {
+                                        self.check_symbol_visibility(
+                                            found.symbol,
+                                            found.owner,
+                                            prop_name,
+                                            property.span(),
+                                            None,
+                                            true,
+                                        );
+                                    }
+                                    return Some(MemberAccessOutcome::Nominal(
+                                        MemberAccessResult {
+                                            resolved: found,
+                                            recv_ty: None,
+                                            is_super_or_static: true,
+                                        },
+                                    ));
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -3389,6 +3750,15 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 );
                 elem
             }
+            Ty::Primitive(PrimitiveTy::Rawptr) => {
+                self.synth_expr(index);
+                self.diagnostics.push(diagnostic::invalid_cast_or_operator(
+                    self.file_id,
+                    expr.span,
+                    "Cannot index `rawptr`; cast to a concrete pointer type (e.g. `*int`) first",
+                ));
+                self.types.error()
+            }
             _ => {
                 self.synth_expr(index);
                 let found = self.types.format_ty(unwrapped, self.symbols);
@@ -3490,6 +3860,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                     self.module,
                     self.diagnostics,
                     self.const_exprs,
+                    &self.global_const_int_values,
                     self.options,
                     self.file_id,
                     self.root_scope,
@@ -3653,6 +4024,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                         self.prelude.option_ty(self.types, val_ty)
                     }
                     None => self.types.error(),
+                    Some(MemberAccessOutcome::NamespaceMember(_)) => self.types.error(),
                 };
                 let wrapped = self.wrap_optional_chain_result(step_ty);
                 self.record_node_type(step.id, wrapped);
@@ -3775,6 +4147,52 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                     ty,
                     type_params: Vec::new(),
                     name: prop_name,
+                }
+            }
+            Some(MemberAccessOutcome::NamespaceMember(sym_id)) => {
+                let kind = self.symbols.get(sym_id).kind.clone();
+                match kind {
+                    SymbolKind::Function { type_params, .. } => {
+                        self.module
+                            .set_resolution(callee.id, Resolution::Symbol(sym_id));
+                        self.ensure_fn_return_resolved(sym_id, callee.span);
+                        let raw_ty = self
+                            .symbols
+                            .get(sym_id)
+                            .ty
+                            .unwrap_or_else(|| self.types.error());
+                        self.record_node_type(callee.id, raw_ty);
+                        CalleeResolution {
+                            ty: raw_ty,
+                            type_params,
+                            name: prop_name,
+                        }
+                    }
+                    SymbolKind::EnumVariant { .. } => {
+                        self.module
+                            .set_resolution(callee.id, Resolution::EnumVariant(sym_id));
+                        CalleeResolution {
+                            ty: self.types.error(),
+                            type_params: Vec::new(),
+                            name: prop_name,
+                        }
+                    }
+                    _ => {
+                        let ty = self.resolve_value_symbol_ty(
+                            callee.id,
+                            sym_id,
+                            property.span(),
+                            &prop_name,
+                            true,
+                            None,
+                        );
+                        self.record_node_type(callee.id, ty);
+                        CalleeResolution {
+                            ty,
+                            type_params: Vec::new(),
+                            name: prop_name,
+                        }
+                    }
                 }
             }
             None => {
@@ -4018,33 +4436,102 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         expected: Option<TyId>,
     ) -> TyId {
         let args = args.unwrap_or(&[]);
-        let ExprKind::Ident(ident) = &callee.kind else {
-            self.diagnostics.push(diagnostic::invalid_cast_or_operator(
-                self.file_id,
-                callee.span,
-                "`new` target must be a `class` or `struct` name",
-            ));
-            for arg in args {
-                self.synth_expr(&arg.expr);
+        let (sym_id, target_name_str) = match &callee.kind {
+            ExprKind::Ident(ident) => {
+                let Some(sym_id) = self
+                    .symbols
+                    .lookup(self.state.current_scope, ident.as_str())
+                else {
+                    self.diagnostics.push(diagnostic::undefined_type(
+                        self.file_id,
+                        ident.span,
+                        ident.as_str(),
+                    ));
+                    for arg in args {
+                        self.synth_expr(&arg.expr);
+                    }
+                    return self.types.error();
+                };
+                self.module.set_span_symbol(ident.span, sym_id);
+                (sym_id, ident.as_str().to_string())
             }
-            return self.types.error();
-        };
-
-        let Some(sym_id) = self
-            .symbols
-            .lookup(self.state.current_scope, ident.as_str())
-        else {
-            self.diagnostics.push(diagnostic::undefined_type(
-                self.file_id,
-                ident.span,
-                ident.as_str(),
-            ));
-            for arg in args {
-                self.synth_expr(&arg.expr);
+            ExprKind::Member {
+                target: ns_expr,
+                property: MemberProperty::Ident(type_ident),
+                is_optional: false,
+            } => {
+                let ExprKind::Ident(ns_ident) = &ns_expr.kind else {
+                    self.diagnostics.push(diagnostic::invalid_cast_or_operator(
+                        self.file_id,
+                        callee.span,
+                        "`new` target must be a `class` or `struct` name",
+                    ));
+                    for arg in args {
+                        self.synth_expr(&arg.expr);
+                    }
+                    return self.types.error();
+                };
+                let Some(ns_sym) = self
+                    .symbols
+                    .lookup(self.state.current_scope, ns_ident.as_str())
+                else {
+                    self.diagnostics.push(diagnostic::undefined_type(
+                        self.file_id,
+                        callee.span,
+                        &format!("{}.{}", ns_ident.as_str(), type_ident.as_str()),
+                    ));
+                    for arg in args {
+                        self.synth_expr(&arg.expr);
+                    }
+                    return self.types.error();
+                };
+                let SymbolKind::ModuleNamespace { export_scope, .. } =
+                    self.symbols.get(ns_sym).kind
+                else {
+                    self.diagnostics.push(diagnostic::invalid_cast_or_operator(
+                        self.file_id,
+                        callee.span,
+                        "`new` target must be a `class` or `struct` name",
+                    ));
+                    for arg in args {
+                        self.synth_expr(&arg.expr);
+                    }
+                    return self.types.error();
+                };
+                self.module
+                    .set_resolution(ns_expr.id, Resolution::Symbol(ns_sym));
+                self.module.set_span_symbol(ns_ident.span, ns_sym);
+                let Some(sym_id) = self.symbols.lookup_local(export_scope, type_ident.as_str())
+                else {
+                    self.diagnostics.push(diagnostic::undefined_type(
+                        self.file_id,
+                        callee.span,
+                        &format!("{}.{}", ns_ident.as_str(), type_ident.as_str()),
+                    ));
+                    for arg in args {
+                        self.synth_expr(&arg.expr);
+                    }
+                    return self.types.error();
+                };
+                self.module.set_span_symbol(type_ident.span, sym_id);
+                (
+                    sym_id,
+                    format!("{}.{}", ns_ident.as_str(), type_ident.as_str()),
+                )
             }
-            return self.types.error();
+            _ => {
+                self.diagnostics.push(diagnostic::invalid_cast_or_operator(
+                    self.file_id,
+                    callee.span,
+                    "`new` target must be a `class` or `struct` name",
+                ));
+                for arg in args {
+                    self.synth_expr(&arg.expr);
+                }
+                return self.types.error();
+            }
         };
-        self.module.set_span_symbol(ident.span, sym_id);
+        let target_name = target_name_str.as_str();
         self.module
             .set_resolution(callee.id, Resolution::Symbol(sym_id));
 
@@ -4075,7 +4562,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 self.diagnostics.push(diagnostic::invalid_cast_or_operator(
                     self.file_id,
                     callee.span,
-                    format!("`{}` is not a `class` or `struct`", ident.as_str()),
+                    format!("`{}` is not a `class` or `struct`", target_name),
                 ));
                 for arg in args {
                     self.synth_expr(&arg.expr);
@@ -4092,10 +4579,11 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 self.module,
                 self.diagnostics,
                 self.const_exprs,
+                &self.global_const_int_values,
                 self.options,
                 self.file_id,
                 self.root_scope,
-                ident.as_str(),
+                target_name,
                 &type_params,
                 type_arguments.map(|ta| ta.args.as_slice()),
                 type_arguments.map_or(expr.span, |ta| ta.span),
@@ -4120,7 +4608,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 .set_generic_instantiation(expr.id, fresh_args.clone());
             self.state.infer.track_instantiation(expr.id);
             self.state.infer.defer_bound_check(
-                ident.as_str(),
+                target_name,
                 type_params.clone(),
                 fresh_args.clone(),
                 expr.span,
@@ -4168,8 +4656,8 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                     expr.span,
                     format!(
                         "Struct `{}` does not define a `constructor`; use struct literal syntax `{} {{ ... }}` instead",
-                        ident.as_str(),
-                        ident.as_str()
+                        target_name,
+                        target_name
                     ),
                 ),
             );
@@ -4209,7 +4697,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                         expr.span,
                         format!(
                             "`new {}()` expects 0 arguments, got {}",
-                            ident.as_str(),
+                            target_name,
                             args.len()
                         ),
                     ));
@@ -4363,15 +4851,22 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
 
         if has_rest {
             let rest_param = fn_ty.params.last().expect("has_rest implies non-empty");
-            let elem_ty = self
-                .prelude
-                .as_array(self.types, rest_param.ty)
-                .unwrap_or(rest_param.ty);
-            for arg in &args[arg_idx..] {
-                if arg.is_spread {
-                    expectations.push(CallArgExpect::Exact(rest_param.ty));
-                } else {
-                    expectations.push(CallArgExpect::Exact(elem_ty));
+            if rest_param.ty == self.prelude.va_list_ty {
+                // C-compatible `...args: VaList` accepts arbitrary trailing FFI-safe arguments.
+                for _ in &args[arg_idx..] {
+                    expectations.push(CallArgExpect::ExtraSynth);
+                }
+            } else {
+                let elem_ty = self
+                    .prelude
+                    .as_array(self.types, rest_param.ty)
+                    .unwrap_or(rest_param.ty);
+                for arg in &args[arg_idx..] {
+                    if arg.is_spread {
+                        expectations.push(CallArgExpect::Exact(rest_param.ty));
+                    } else {
+                        expectations.push(CallArgExpect::Exact(elem_ty));
+                    }
                 }
             }
         } else {
@@ -4467,25 +4962,63 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         si: &'ast StructInstantiationExpr,
         expected: Option<TyId>,
     ) -> TyId {
-        if si.struct_name.parts.len() > 1 {
-            self.diagnostics.push(diagnostic::undefined_type(
-                self.file_id,
-                si.struct_name.span,
-                &si.struct_name.to_string(),
-            ));
-            return self.types.error();
-        }
-        let ident = &si.struct_name.parts[0];
-        let Some(struct_sym) = self
-            .symbols
-            .lookup(self.state.current_scope, ident.as_str())
-        else {
-            self.diagnostics.push(diagnostic::undefined_type(
-                self.file_id,
-                ident.span,
-                ident.as_str(),
-            ));
-            return self.types.error();
+        let (ident, struct_sym) = match si.struct_name.parts.as_slice() {
+            [single] => {
+                let Some(sym_id) = self
+                    .symbols
+                    .lookup(self.state.current_scope, single.as_str())
+                else {
+                    self.diagnostics.push(diagnostic::undefined_type(
+                        self.file_id,
+                        single.span,
+                        single.as_str(),
+                    ));
+                    return self.types.error();
+                };
+                (single, sym_id)
+            }
+            [ns_ident, type_ident] => {
+                let Some(ns_sym) = self
+                    .symbols
+                    .lookup(self.state.current_scope, ns_ident.as_str())
+                else {
+                    self.diagnostics.push(diagnostic::undefined_type(
+                        self.file_id,
+                        si.struct_name.span,
+                        &si.struct_name.to_string(),
+                    ));
+                    return self.types.error();
+                };
+                let SymbolKind::ModuleNamespace { export_scope, .. } =
+                    self.symbols.get(ns_sym).kind
+                else {
+                    self.diagnostics.push(diagnostic::undefined_type(
+                        self.file_id,
+                        si.struct_name.span,
+                        &si.struct_name.to_string(),
+                    ));
+                    return self.types.error();
+                };
+                self.module.set_span_symbol(ns_ident.span, ns_sym);
+                let Some(sym_id) = self.symbols.lookup_local(export_scope, type_ident.as_str())
+                else {
+                    self.diagnostics.push(diagnostic::undefined_type(
+                        self.file_id,
+                        si.struct_name.span,
+                        &si.struct_name.to_string(),
+                    ));
+                    return self.types.error();
+                };
+                (type_ident, sym_id)
+            }
+            _ => {
+                self.diagnostics.push(diagnostic::undefined_type(
+                    self.file_id,
+                    si.struct_name.span,
+                    &si.struct_name.to_string(),
+                ));
+                return self.types.error();
+            }
         };
 
         let SymbolKind::Struct {
@@ -4514,6 +5047,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 self.module,
                 self.diagnostics,
                 self.const_exprs,
+                &self.global_const_int_values,
                 self.options,
                 self.file_id,
                 self.root_scope,
@@ -4698,7 +5232,34 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             self.check_expr(val_expr, resolved_ft);
         }
 
-        if !has_spread {
+        let is_union = self
+            .struct_reprs
+            .get(&struct_sym)
+            .is_some_and(|r| r.is_union);
+        if is_union {
+            if has_spread {
+                self.diagnostics.push(diagnostic::invalid_extern_or_attribute(
+                    self.file_id,
+                    expr.span,
+                    format!(
+                        "Spread syntax is not allowed in `#[repr(union)]` struct `{}` initialization",
+                        ident.as_str()
+                    ),
+                ));
+            }
+            if si.fields.len() != 1 {
+                self.diagnostics
+                    .push(diagnostic::invalid_extern_or_attribute(
+                        self.file_id,
+                        expr.span,
+                        format!(
+                            "Union struct `{}` must be initialized with exactly one field, got {}",
+                            ident.as_str(),
+                            si.fields.len()
+                        ),
+                    ));
+            }
+        } else if !has_spread {
             let defaults = self.struct_default_fields.get(&struct_sym);
             let mut missing = Vec::new();
             for (m_name, &m_sym) in self.symbols.scope(member_scope).bindings() {
@@ -5095,7 +5656,11 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
 
     /// Evaluates a compile-time constant integer expression in the active scope.
     fn eval_const_int_local(&self, expr: &Expr) -> Result<i128, ConstEvalError> {
-        let mut cache = HashMap::new();
+        let mut cache: HashMap<SymbolId, Result<i128, ConstEvalError>> = self
+            .global_const_int_values
+            .iter()
+            .map(|(&sym, &val)| (sym, Ok(val)))
+            .collect();
         let mut stack = Vec::new();
         eval_const_int_in_scope(
             self.symbols,
@@ -6300,6 +6865,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 self.module,
                 self.diagnostics,
                 self.const_exprs,
+                &self.global_const_int_values,
                 self.options,
                 self.file_id,
                 self.root_scope,
@@ -6391,34 +6957,27 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 property,
                 is_optional: false,
             } => {
-                let ExprKind::Ident(enum_id_ast) = &target.kind else {
-                    return None;
-                };
-                if self
-                    .check_forbidden_default_param_ident(enum_id_ast)
-                    .is_some()
-                {
-                    return None;
-                }
-                let enum_sym = self
-                    .symbols
-                    .lookup(self.state.current_scope, enum_id_ast.as_str())?;
-                if !matches!(self.symbols.get(enum_sym).kind, SymbolKind::Enum { .. }) {
-                    return None;
-                }
+                let target_info = self.try_lookup_enum_namespace_expr(target)?;
                 let v_name = member_prop_name(property);
-                let v_sym = self.symbols.lookup_member(enum_sym, v_name)?;
+                let v_sym = self.symbols.lookup_member(target_info.enum_sym, v_name)?;
                 if !matches!(self.symbols.get(v_sym).kind, SymbolKind::EnumVariant { .. }) {
                     return None;
                 }
+                if let Some((ns_expr, ns_id, ns_sym)) = target_info.ns_info {
+                    self.module
+                        .set_resolution(ns_expr.id, Resolution::Symbol(ns_sym));
+                    self.module.set_span_symbol(ns_id.span, ns_sym);
+                }
                 self.module
-                    .set_resolution(target.id, Resolution::Symbol(enum_sym));
-                self.module.set_span_symbol(enum_id_ast.span, enum_sym);
+                    .set_resolution(target.id, Resolution::Symbol(target_info.enum_sym));
+                if let Some(enum_span) = last_ident_or_member_span(target) {
+                    self.module.set_span_symbol(enum_span, target_info.enum_sym);
+                }
                 self.module.set_span_symbol(property.span(), v_sym);
                 (
-                    enum_sym,
+                    target_info.enum_sym,
                     v_sym,
-                    format!("{}.{}", enum_id_ast.as_str(), v_name),
+                    format!("{}.{}", target_info.enum_label, v_name),
                     Some(target.id),
                 )
             }
@@ -7156,6 +7715,212 @@ fn is_contextual_value_expr(expr: &Expr) -> bool {
     }
 }
 
+/// Resolved `Enum` or `Ns.Enum` qualifier returned by [`Pass3Checker::try_lookup_enum_namespace_expr`].
+struct EnumNamespaceTarget<'ast> {
+    enum_sym: SymbolId,
+    enum_label: String,
+    ns_info: Option<(&'ast Expr, &'ast incolith_ast::Ident, SymbolId)>,
+}
+
+impl<'a, 'ast> Pass3Checker<'a, 'ast> {
+    /// Checks an `unsafe { ... }` block expression, returning its tail expression type or `void`/`never`.
+    fn check_unsafe_expr(
+        &mut self,
+        block: &'ast incolith_ast::Block,
+        expected: Option<TyId>,
+    ) -> TyId {
+        let saved_scope = self.state.current_scope;
+        let block_scope = self
+            .symbols
+            .create_scope(ScopeKind::Block, Some(saved_scope));
+        self.state.current_scope = block_scope;
+
+        let mut result_ty = self.types.void();
+        if let Some((last, prefix)) = block.statements.split_last() {
+            for stmt in prefix {
+                self.check_stmt(stmt);
+            }
+            if let incolith_ast::StmtKind::Expr(tail) = &last.kind {
+                result_ty = match expected {
+                    Some(exp) => self.check_expr(tail, exp),
+                    None => self.synth_expr(tail),
+                };
+            } else {
+                self.check_stmt(last);
+                if matches!(
+                    last.kind,
+                    incolith_ast::StmtKind::Return(_)
+                        | incolith_ast::StmtKind::Break(_)
+                        | incolith_ast::StmtKind::Continue(_)
+                ) {
+                    result_ty = self.types.never();
+                }
+            }
+        }
+
+        self.state.current_scope = saved_scope;
+        result_ty
+    }
+
+    /// Resolves static members on predefined primitive types (currently `string.fromCString`).
+    fn synth_predefined_type_member(
+        &mut self,
+        expr: &'ast Expr,
+        predef: incolith_ast::PredefinedType,
+        member: &incolith_ast::Ident,
+    ) -> TyId {
+        if predef == incolith_ast::PredefinedType::String && member.as_str() == "fromCString" {
+            let sym_id = self.prelude.string_from_cstring;
+            self.module
+                .set_resolution(expr.id, Resolution::Member(sym_id));
+            self.module.set_span_symbol(member.span, sym_id);
+            return self
+                .symbols
+                .get(sym_id)
+                .ty
+                .unwrap_or_else(|| self.types.error());
+        }
+        let prim = PrimitiveTy::from_ast(predef);
+        self.diagnostics.push(diagnostic::undefined_member(
+            self.file_id,
+            member.span,
+            prim.canonical_name(),
+            member.as_str(),
+        ));
+        self.types.error()
+    }
+
+    /// Returns `true` if `target` directly names a field (or nested field/element) inside a `#[repr(packed)]` struct.
+    fn is_packed_struct_field_place(&self, target: &Expr) -> bool {
+        let mut cur = unwrap_parens(target);
+        loop {
+            match &cur.kind {
+                ExprKind::Member {
+                    target: recv,
+                    is_optional: false,
+                    ..
+                } => {
+                    if let Some(Resolution::Member(sym_id)) = self.module.resolution(cur.id) {
+                        if let SymbolKind::Field { owner, .. } = self.symbols.get(sym_id).kind {
+                            if self.struct_reprs.get(&owner).is_some_and(|r| r.is_packed) {
+                                return true;
+                            }
+                        }
+                    }
+                    let recv_ty = self
+                        .module
+                        .node_type(recv.id)
+                        .map(|t| self.state.infer.resolve_shallow_readonly(self.types, t));
+                    // Stop walking once crossing a heap class reference or raw pointer indirection.
+                    if let Some(ty) = recv_ty {
+                        if matches!(self.types.get(ty), Ty::Pointer { .. })
+                            || matches!(
+                                self.types.get(ty),
+                                Ty::Named { symbol, .. }
+                                    if matches!(
+                                        self.symbols.get(*symbol).kind,
+                                        SymbolKind::Class { .. }
+                                    )
+                            )
+                        {
+                            return false;
+                        }
+                    }
+                    cur = unwrap_parens(recv);
+                }
+                ExprKind::Index {
+                    target: recv,
+                    is_optional: false,
+                    ..
+                } => {
+                    let recv_ty = self
+                        .module
+                        .node_type(recv.id)
+                        .map(|t| self.state.infer.resolve_shallow_readonly(self.types, t));
+                    if let Some(ty) = recv_ty {
+                        if !matches!(self.types.get(ty), Ty::FixedArray { .. }) {
+                            return false;
+                        }
+                    }
+                    cur = unwrap_parens(recv);
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    /// Resolves `Enum` or `Ns.Enum` expression targets for unit and payload enum variant lookup.
+    fn try_lookup_enum_namespace_expr(
+        &mut self,
+        target: &'ast Expr,
+    ) -> Option<EnumNamespaceTarget<'ast>> {
+        match &target.kind {
+            ExprKind::Ident(enum_id_ast) => {
+                if self
+                    .check_forbidden_default_param_ident(enum_id_ast)
+                    .is_some()
+                {
+                    return None;
+                }
+                let enum_sym = self
+                    .symbols
+                    .lookup(self.state.current_scope, enum_id_ast.as_str())?;
+                if matches!(self.symbols.get(enum_sym).kind, SymbolKind::Enum { .. }) {
+                    Some(EnumNamespaceTarget {
+                        enum_sym,
+                        enum_label: enum_id_ast.as_str().to_string(),
+                        ns_info: None,
+                    })
+                } else {
+                    None
+                }
+            }
+            ExprKind::Member {
+                target: ns_expr,
+                property: MemberProperty::Ident(enum_ident),
+                is_optional: false,
+            } => {
+                let ExprKind::Ident(ns_ident) = &ns_expr.kind else {
+                    return None;
+                };
+                if self.check_forbidden_default_param_ident(ns_ident).is_some() {
+                    return None;
+                }
+                let ns_sym = self
+                    .symbols
+                    .lookup(self.state.current_scope, ns_ident.as_str())?;
+                let SymbolKind::ModuleNamespace { export_scope, .. } =
+                    self.symbols.get(ns_sym).kind
+                else {
+                    return None;
+                };
+                let enum_sym = self
+                    .symbols
+                    .lookup_local(export_scope, enum_ident.as_str())?;
+                if matches!(self.symbols.get(enum_sym).kind, SymbolKind::Enum { .. }) {
+                    Some(EnumNamespaceTarget {
+                        enum_sym,
+                        enum_label: format!("{}.{}", ns_ident.as_str(), enum_ident.as_str()),
+                        ns_info: Some((ns_expr.as_ref(), ns_ident, ns_sym)),
+                    })
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Returns the terminal identifier span of a bare identifier or member expression.
+fn last_ident_or_member_span(expr: &Expr) -> Option<Span> {
+    match &expr.kind {
+        ExprKind::Ident(id) => Some(id.span),
+        ExprKind::Member { property, .. } => Some(property.span()),
+        _ => None,
+    }
+}
+
 /// Returns the identifier string of a [`MemberProperty`].
 fn member_prop_name(prop: &MemberProperty) -> &str {
     match prop {
@@ -7165,7 +7930,7 @@ fn member_prop_name(prop: &MemberProperty) -> &str {
 }
 
 /// Unwraps parenthesized wrappers around an expression.
-fn unwrap_parens(mut expr: &Expr) -> &Expr {
+pub(crate) fn unwrap_parens(mut expr: &Expr) -> &Expr {
     while let ExprKind::Parenthesized(inner) = &expr.kind {
         expr = inner;
     }

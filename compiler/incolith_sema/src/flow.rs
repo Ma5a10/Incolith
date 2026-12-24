@@ -1582,6 +1582,9 @@ impl<'a> Pass4Checker<'a> {
             },
             ExprKind::Ident(_) => match self.module().resolution(inner.id) {
                 Some(Resolution::Symbol(sym)) => {
+                    if self.module().is_imported_binding(sym) {
+                        return ReceiverMutability::Immutable("an imported read-only binding");
+                    }
                     let info = self.symbols().get(sym);
                     match &info.kind {
                         SymbolKind::Variable { binding, .. } => match binding {
@@ -1617,6 +1620,18 @@ impl<'a> Pass4Checker<'a> {
                 is_optional: false,
                 ..
             } => {
+                // Namespace-qualified value binding (`Ns.pt.mutate()`): value types are read-only.
+                let parent_is_namespace = matches!(
+                    self.module().resolution(parent.id),
+                    Some(Resolution::Symbol(sym))
+                        if matches!(
+                            self.symbols().get(sym).kind,
+                            SymbolKind::ModuleNamespace { .. }
+                        )
+                );
+                if parent_is_namespace {
+                    return ReceiverMutability::Immutable("an imported namespace binding");
+                }
                 let parent_ty_is_ref = self.module().node_type(parent.id).is_some_and(|ty| {
                     match self.types().get(ty) {
                         Ty::Reference { is_const, .. } | Ty::Pointer { is_const, .. } => *is_const,
@@ -3120,6 +3135,8 @@ impl<'a> Pass4Checker<'a> {
                         || *symbol == p.readonly_map
                         || *symbol == p.span
                         || *symbol == p.readonly_span
+                        || *symbol == p.cstring
+                        || *symbol == p.va_list
                     {
                         false
                     } else {

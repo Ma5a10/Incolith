@@ -24,6 +24,8 @@ pub struct ModuleId(pub u32);
 impl ModuleId {
     /// Reserved module identifier owning built-in Prelude declarations.
     pub const PRELUDE: Self = Self(u32::MAX - 1);
+    /// Starting high ID allocated downward for built-in virtual modules (e.g. `"incolith:ffi"`).
+    pub const BUILTIN_BASE: u32 = u32::MAX - 2;
     /// Sentinel identifier for an unattached or synthetic module slot.
     pub const DUMMY: Self = Self(u32::MAX);
 
@@ -31,6 +33,22 @@ impl ModuleId {
     #[inline]
     pub const fn new(raw: u32) -> Self {
         Self(raw)
+    }
+
+    /// Creates a reserved [`ModuleId`] for the `idx`-th built-in virtual module.
+    #[inline]
+    pub const fn builtin(idx: u32) -> Self {
+        Self(Self::BUILTIN_BASE - idx)
+    }
+
+    /// Returns the index into `SemanticModel::builtin_module_semas` if this is a built-in virtual module.
+    #[inline]
+    pub const fn builtin_index(self) -> Option<usize> {
+        if self.0 <= Self::BUILTIN_BASE && self.0 > Self::BUILTIN_BASE - 1024 {
+            Some((Self::BUILTIN_BASE - self.0) as usize)
+        } else {
+            None
+        }
     }
 
     /// Returns the underlying `u32` value.
@@ -49,6 +67,12 @@ impl ModuleId {
     #[inline]
     pub const fn is_prelude(self) -> bool {
         self.0 == Self::PRELUDE.0
+    }
+
+    /// Returns `true` if this is a built-in virtual module ID.
+    #[inline]
+    pub const fn is_builtin_virtual(self) -> bool {
+        self.builtin_index().is_some()
     }
 
     /// Returns `true` if this is the sentinel [`ModuleId::DUMMY`].
@@ -303,7 +327,10 @@ pub enum SymbolKind {
         link_name: Option<String>,
     },
     /// Namespace binding produced by `import * as Ns from "..."`.
-    ModuleNamespace { target_module: ModuleId },
+    ModuleNamespace {
+        target_module: ModuleId,
+        export_scope: ScopeId,
+    },
 }
 
 /// Entry stored in [`SymbolTable`] representing a declared entity.
@@ -376,6 +403,8 @@ pub enum ScopeKind {
     Prelude,
     /// Top-level scope of a compilation module.
     Module(ModuleId),
+    /// Public export surface scope of a compilation module (no parent).
+    ModuleExports(ModuleId),
     /// Member scope of a `struct`, `class`, `interface`, or `enum`.
     Type(SymbolId),
     /// Function/method/constructor/accessor scope holding parameters and top-level body bindings.

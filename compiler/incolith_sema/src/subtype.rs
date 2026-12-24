@@ -1431,6 +1431,10 @@ pub fn check_cast(
             Ty::Pointer { .. } | Ty::Primitive(PrimitiveTy::Rawptr),
             Ty::Pointer { .. } | Ty::Primitive(PrimitiveTy::Rawptr),
         ) => CastCheck::Allowed,
+        // Safe reference -> Raw pointer (`&arr as rawptr`, `&arr as *int`)
+        (Ty::Reference { .. }, Ty::Pointer { .. } | Ty::Primitive(PrimitiveTy::Rawptr)) => {
+            CastCheck::Allowed
+        }
         // Pointer-sized integer (size_t / isize) <-> Raw pointer
         (
             Ty::Primitive(PrimitiveTy::Usize | PrimitiveTy::Isize),

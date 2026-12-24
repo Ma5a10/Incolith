@@ -6,13 +6,13 @@
 
 //! Pass 2 LLVM IR emission for module initialization, functions, and statements.
 
-use inkwell::values::FunctionValue;
 use incolith_ast::{
     BindingTarget, Block, BreakStmt, ContinueStmt, Decl, DeclKind, DoWhileStmt, Expr, ExprKind,
     ForInit, ForStmt, FunctionDecl, IfStmt, LabeledStmt, LiteralKind, Parameter, SourceElement,
     Span, Stmt, StmtKind, VariableDecl, VariableStmt, WhileStmt,
 };
 use incolith_sema::{Resolution, SymbolId, SymbolKind, Ty, TyId};
+use inkwell::values::FunctionValue;
 
 use crate::context::{BlockBreakTarget, CodegenCtx, CurrentFnState, LocalSlot, LoopTarget};
 use crate::emit_expr::{emit_expr_discard, emit_rvalue};
@@ -295,7 +295,10 @@ fn emit_function<'ctx, 'a>(
         // Automatically run module initialization at `main` entry (guarded against re-execution).
         if func.name.as_str() == mangle::MAIN_FN {
             let init_fn = ctx.module_init_fn.ok_or_else(|| {
-                CodegenError::ir_generation("missing `__incolith_module_init` declaration", func.span)
+                CodegenError::ir_generation(
+                    "missing `__incolith_module_init` declaration",
+                    func.span,
+                )
             })?;
             ctx.builder.build_call(init_fn, &[], "").map_err(|err| {
                 CodegenError::ir_generation(
@@ -510,10 +513,7 @@ pub(crate) fn emit_stmt(ctx: &mut CodegenCtx<'_, '_>, stmt: &Stmt) -> Result<(),
             "`defer` statements are not supported in codegen MVP",
             stmt.span,
         )),
-        StmtKind::Unsafe(_) => Err(CodegenError::unsupported(
-            "`unsafe` blocks are not supported in codegen MVP",
-            stmt.span,
-        )),
+        StmtKind::Unsafe(unsafe_stmt) => emit_block(ctx, &unsafe_stmt.block),
         StmtKind::Error => Err(CodegenError::semantic_inconsistency(
             "cannot generate code for parser error statement",
             stmt.span,

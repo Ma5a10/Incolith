@@ -71,6 +71,7 @@ pub struct ModuleSema {
     pub file_id: FileId,
     pub name: String,
     pub root_scope: ScopeId,
+    pub export_scope: ScopeId,
     node_types: Vec<Option<TyId>>,
     node_resolutions: HashMap<NodeId, Resolution>,
     span_symbols: HashMap<Span, SymbolId>,
@@ -78,6 +79,10 @@ pub struct ModuleSema {
     generic_instantiations: HashMap<NodeId, Vec<TyId>>,
     closure_captures: HashMap<NodeId, Vec<CaptureInfo>>,
     exhaustive_switches: HashSet<NodeId>,
+    exports: HashMap<String, SymbolId>,
+    default_export: Option<SymbolId>,
+    imports: Vec<ModuleId>,
+    imported_bindings: HashSet<SymbolId>,
 }
 
 impl ModuleSema {
@@ -87,12 +92,14 @@ impl ModuleSema {
         file_id: FileId,
         name: impl Into<String>,
         root_scope: ScopeId,
+        export_scope: ScopeId,
     ) -> Self {
         Self {
             module_id,
             file_id,
             name: name.into(),
             root_scope,
+            export_scope,
             node_types: Vec::new(),
             node_resolutions: HashMap::new(),
             span_symbols: HashMap::new(),
@@ -100,6 +107,10 @@ impl ModuleSema {
             generic_instantiations: HashMap::new(),
             closure_captures: HashMap::new(),
             exhaustive_switches: HashSet::new(),
+            exports: HashMap::new(),
+            default_export: None,
+            imports: Vec::new(),
+            imported_bindings: HashSet::new(),
         }
     }
 
@@ -244,6 +255,107 @@ impl ModuleSema {
     pub fn is_switch_exhaustive(&self, id: NodeId) -> bool {
         !id.is_dummy() && self.exhaustive_switches.contains(&id)
     }
+
+    /// Returns the public export scope ID for this module.
+    #[inline]
+    pub const fn export_scope(&self) -> ScopeId {
+        self.export_scope
+    }
+
+    /// Returns all named exports registered by this module.
+    #[inline]
+    pub fn exports(&self) -> &HashMap<String, SymbolId> {
+        &self.exports
+    }
+
+    /// Looks up a named export symbol by its exported name.
+    #[inline]
+    pub fn export(&self, name: &str) -> Option<SymbolId> {
+        self.exports.get(name).copied()
+    }
+
+    /// Registers a named export mapping `name -> sym`.
+    #[inline]
+    pub fn insert_export(&mut self, name: impl Into<String>, sym: SymbolId) {
+        self.exports.insert(name.into(), sym);
+    }
+
+    /// Returns the `export default` symbol for this module, if declared.
+    #[inline]
+    pub const fn default_export(&self) -> Option<SymbolId> {
+        self.default_export
+    }
+
+    /// Sets the `export default` symbol for this module.
+    #[inline]
+    pub fn set_default_export(&mut self, sym: SymbolId) {
+        self.default_export = Some(sym);
+    }
+
+    /// Returns the ordered list of directly imported/re-exported dependency modules.
+    #[inline]
+    pub fn imports(&self) -> &[ModuleId] {
+        &self.imports
+    }
+
+    /// Records a direct dependency module ID if not already present.
+    #[inline]
+    pub fn add_import(&mut self, module_id: ModuleId) {
+        if !self.imports.contains(&module_id) {
+            self.imports.push(module_id);
+        }
+    }
+
+    /// Returns `true` if `sym` was imported into this module as a read-only live binding.
+    #[inline]
+    pub fn is_imported_binding(&self, sym: SymbolId) -> bool {
+        self.imported_bindings.contains(&sym)
+    }
+
+    /// Marks `sym` as an imported read-only binding inside this module.
+    #[inline]
+    pub fn mark_imported_binding(&mut self, sym: SymbolId) {
+        self.imported_bindings.insert(sym);
+    }
+}
+
+/// Memory layout metadata recorded for a `struct` declaration from `#[repr(...)]` attributes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StructRepr {
+    /// Standard C ABI field ordering and padding (always `true` unless packed/union overrides).
+    pub is_c: bool,
+    /// `#[repr(packed)]` — zero inter-field padding.
+    pub is_packed: bool,
+    /// `#[repr(union)]` — C untagged union with all fields at offset 0.
+    pub is_union: bool,
+    /// Optional explicit alignment override from `#[repr(align(N))]` (power of two).
+    pub align: Option<u32>,
+}
+
+impl Default for StructRepr {
+    /// Returns the default standard C layout representation.
+    #[inline]
+    fn default() -> Self {
+        Self {
+            is_c: true,
+            is_packed: false,
+            is_union: false,
+            align: None,
+        }
+    }
+}
+
+/// FFI linkage and ABI metadata recorded for an `extern` function or variable declaration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternMeta {
+    pub abi: String,
+    pub link_libs: Vec<String>,
+    pub link_name: Option<String>,
+    pub export_name: Option<String>,
+    pub has_body: bool,
+    pub is_exported: bool,
+    pub is_variadic: bool,
+    pub has_va_list: bool,
 }
 
 /// Complete side-table semantic model shared with HIR/MIR lowering, LLVM codegen, LSP, and MCP.
@@ -253,28 +365,62 @@ pub struct SemanticModel {
     pub symbols: SymbolTable,
     pub prelude: PreludeSymbols,
     modules: Vec<ModuleSema>,
+    builtin_module_semas: Vec<ModuleSema>,
     entry_module: Option<ModuleId>,
+    module_order: Vec<ModuleId>,
+    builtin_modules: HashMap<String, ModuleId>,
+    const_int_values: HashMap<SymbolId, i128>,
     mutating_methods: HashSet<SymbolId>,
+    struct_reprs: HashMap<SymbolId, StructRepr>,
+    extern_metadata: HashMap<SymbolId, ExternMeta>,
 }
 
 impl SemanticModel {
-    /// Creates a new [`SemanticModel`] pre-populated with the built-in Prelude environment.
+    /// Creates a new [`SemanticModel`] pre-populated with default [`crate::SemaOptions`].
     pub fn new() -> Self {
+        Self::with_options(crate::SemaOptions::default())
+    }
+
+    /// Creates a new [`SemanticModel`] with Prelude and built-in virtual modules configured for `options`.
+    pub fn with_options(options: crate::SemaOptions) -> Self {
         let mut types = TypeInterner::new();
         let mut symbols = SymbolTable::new();
         let prelude = PreludeSymbols::register(&mut symbols, &mut types);
 
-        Self {
+        let mut model = Self {
             types,
             symbols,
             prelude,
             modules: Vec::new(),
+            builtin_module_semas: Vec::new(),
             entry_module: None,
+            module_order: Vec::new(),
+            builtin_modules: HashMap::new(),
+            const_int_values: HashMap::new(),
             mutating_methods: HashSet::new(),
+            struct_reprs: HashMap::new(),
+            extern_metadata: HashMap::new(),
+        };
+
+        let ffi_mod_id = model.register_builtin_module("incolith:ffi", "incolith:ffi");
+        let ffi_export_scope = model.module(ffi_mod_id).unwrap().export_scope();
+        let ffi_exports = model.prelude.register_ffi_virtual_module(
+            &mut model.symbols,
+            &mut model.types,
+            ffi_mod_id,
+            ffi_export_scope,
+            options,
+        );
+        if let Some(ffi_mod) = model.module_mut(ffi_mod_id) {
+            for (name, sym) in ffi_exports {
+                ffi_mod.insert_export(name, sym);
+            }
         }
+
+        model
     }
 
-    /// Registers a new module with a fresh module scope parented to the Prelude scope.
+    /// Registers a new module with fresh module and export scopes.
     ///
     /// The first registered module automatically becomes the entry module.
     pub fn add_module(&mut self, file_id: FileId, name: impl Into<String>) -> ModuleId {
@@ -283,12 +429,93 @@ impl SemanticModel {
             ScopeKind::Module(module_id),
             Some(self.symbols.prelude_scope()),
         );
-        self.modules
-            .push(ModuleSema::new(module_id, file_id, name, root_scope));
+        let export_scope = self
+            .symbols
+            .create_scope(ScopeKind::ModuleExports(module_id), None);
+        self.modules.push(ModuleSema::new(
+            module_id,
+            file_id,
+            name,
+            root_scope,
+            export_scope,
+        ));
         if self.entry_module.is_none() {
             self.entry_module = Some(module_id);
         }
         module_id
+    }
+
+    /// Registers a built-in virtual module (e.g. `"incolith:ffi"`) separately from user modules.
+    pub fn register_builtin_module(
+        &mut self,
+        specifier: impl Into<String>,
+        name: impl Into<String>,
+    ) -> ModuleId {
+        let specifier = specifier.into();
+        if let Some(&existing) = self.builtin_modules.get(&specifier) {
+            return existing;
+        }
+        let module_id = ModuleId::builtin(self.builtin_module_semas.len() as u32);
+        let root_scope = self.symbols.create_scope(
+            ScopeKind::Module(module_id),
+            Some(self.symbols.prelude_scope()),
+        );
+        let export_scope = self
+            .symbols
+            .create_scope(ScopeKind::ModuleExports(module_id), None);
+        self.builtin_module_semas.push(ModuleSema::new(
+            module_id,
+            FileId::DUMMY,
+            name,
+            root_scope,
+            export_scope,
+        ));
+        self.builtin_modules.insert(specifier, module_id);
+        module_id
+    }
+
+    /// Looks up a built-in virtual module ID by its import specifier.
+    #[inline]
+    pub fn builtin_module(&self, specifier: &str) -> Option<ModuleId> {
+        self.builtin_modules.get(specifier).copied()
+    }
+
+    /// Sets the topological analysis order (`dependencies -> dependents`).
+    #[inline]
+    pub fn set_module_order(&mut self, order: Vec<ModuleId>) {
+        self.module_order = order;
+    }
+
+    /// Returns modules in topological analysis order (`dependencies -> dependents`).
+    #[inline]
+    pub fn module_order(&self) -> &[ModuleId] {
+        &self.module_order
+    }
+
+    /// Looks up a module side-table by its canonical name (checking user and built-in modules).
+    pub fn module_by_name(&self, name: &str) -> Option<&ModuleSema> {
+        self.modules
+            .iter()
+            .chain(self.builtin_module_semas.iter())
+            .find(|m| m.name == name)
+    }
+
+    /// Records a resolved compile-time integer constant value for cross-module evaluation.
+    #[inline]
+    pub fn record_const_int(&mut self, sym: SymbolId, value: i128) {
+        self.const_int_values.insert(sym, value);
+    }
+
+    /// Returns all recorded compile-time integer constant values across analyzed modules.
+    #[inline]
+    pub fn const_int_values(&self) -> &HashMap<SymbolId, i128> {
+        &self.const_int_values
+    }
+
+    /// Sets the entry [`ModuleId`] explicitly.
+    #[inline]
+    pub fn set_entry_module(&mut self, module_id: ModuleId) {
+        self.entry_module = Some(module_id);
     }
 
     /// Returns the entry [`ModuleId`], if at least one module has been added.
@@ -315,6 +542,9 @@ impl SemanticModel {
         if id.is_dummy() || id.is_prelude() {
             return None;
         }
+        if let Some(idx) = id.builtin_index() {
+            return self.builtin_module_semas.get(idx);
+        }
         self.modules.get(id.as_usize())
     }
 
@@ -323,6 +553,9 @@ impl SemanticModel {
     pub fn module_mut(&mut self, id: ModuleId) -> Option<&mut ModuleSema> {
         if id.is_dummy() || id.is_prelude() {
             return None;
+        }
+        if let Some(idx) = id.builtin_index() {
+            return self.builtin_module_semas.get_mut(idx);
         }
         self.modules.get_mut(id.as_usize())
     }
@@ -341,7 +574,11 @@ impl SemanticModel {
         if id.is_dummy() || id.is_prelude() {
             return None;
         }
-        let module = self.modules.get_mut(id.as_usize())?;
+        let module = if let Some(idx) = id.builtin_index() {
+            self.builtin_module_semas.get_mut(idx)?
+        } else {
+            self.modules.get_mut(id.as_usize())?
+        };
         Some((&mut self.types, &mut self.symbols, &self.prelude, module))
     }
 
@@ -392,6 +629,42 @@ impl SemanticModel {
     #[inline]
     pub fn mutating_methods(&self) -> &HashSet<SymbolId> {
         &self.mutating_methods
+    }
+
+    /// Records `#[repr(...)]` layout metadata for a `struct` symbol.
+    #[inline]
+    pub fn set_struct_repr(&mut self, sym: SymbolId, repr: StructRepr) {
+        self.struct_reprs.insert(sym, repr);
+    }
+
+    /// Returns recorded [`StructRepr`] metadata for `sym`, if any.
+    #[inline]
+    pub fn struct_repr(&self, sym: SymbolId) -> Option<StructRepr> {
+        self.struct_reprs.get(&sym).copied()
+    }
+
+    /// Returns all recorded [`StructRepr`] entries across analyzed modules.
+    #[inline]
+    pub fn struct_reprs(&self) -> &HashMap<SymbolId, StructRepr> {
+        &self.struct_reprs
+    }
+
+    /// Records FFI linkage/ABI metadata for an `extern` declaration symbol.
+    #[inline]
+    pub fn set_extern_meta(&mut self, sym: SymbolId, meta: ExternMeta) {
+        self.extern_metadata.insert(sym, meta);
+    }
+
+    /// Returns recorded [`ExternMeta`] metadata for `sym`, if any.
+    #[inline]
+    pub fn extern_meta(&self, sym: SymbolId) -> Option<&ExternMeta> {
+        self.extern_metadata.get(&sym)
+    }
+
+    /// Returns all recorded [`ExternMeta`] entries across analyzed modules.
+    #[inline]
+    pub fn extern_metadata(&self) -> &HashMap<SymbolId, ExternMeta> {
+        &self.extern_metadata
     }
 }
 

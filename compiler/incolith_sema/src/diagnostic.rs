@@ -327,6 +327,60 @@ pub fn unresolved_import_export(file_id: FileId, span: Span, name: &str) -> Diag
     .with_primary_label(file_id, span, "not declared in this module")
 }
 
+/// Builds a module-not-found error (`E5001`) when resolving an import or re-export specifier.
+pub fn module_not_found(file_id: FileId, span: Span, specifier: &str, reason: &str) -> Diagnostic {
+    let mut diag = Diagnostic::error(format!("Cannot find module `{}`", specifier))
+        .with_code(SemaErrorCode::ModuleNotFound.as_str())
+        .with_primary_label(file_id, span, "module could not be resolved");
+    if !reason.is_empty() {
+        diag = diag.with_note(reason.to_string());
+    }
+    diag
+}
+
+/// Builds a cyclic module dependency error (`E5002`).
+pub fn cyclic_module_dependency(file_id: FileId, span: Span, cycle_desc: &str) -> Diagnostic {
+    Diagnostic::error(format!("Cyclic module dependency detected: {}", cycle_desc))
+        .with_code(SemaErrorCode::CyclicModuleDependency.as_str())
+        .with_primary_label(file_id, span, "cyclic import here")
+        .with_hint(
+            "Break the circular dependency by moving shared declarations into a separate module.",
+        )
+}
+
+/// Builds an unresolved named import/re-export error (`E5003`) targeting another module.
+pub fn unresolved_import_from_module(
+    file_id: FileId,
+    span: Span,
+    name: &str,
+    module_specifier: &str,
+) -> Diagnostic {
+    Diagnostic::error(format!(
+        "Module `{}` does not export `{}`",
+        module_specifier, name
+    ))
+    .with_code(SemaErrorCode::UnresolvedImportExport.as_str())
+    .with_primary_label(
+        file_id,
+        span,
+        format!("`{}` is not exported by `{}`", name, module_specifier),
+    )
+}
+
+/// Builds a missing default export error (`E5003`) when importing a default binding.
+pub fn missing_default_export(file_id: FileId, span: Span, module_specifier: &str) -> Diagnostic {
+    Diagnostic::error(format!(
+        "Module `{}` does not have a default export",
+        module_specifier
+    ))
+    .with_code(SemaErrorCode::UnresolvedImportExport.as_str())
+    .with_primary_label(
+        file_id,
+        span,
+        format!("no `export default` in `{}`", module_specifier),
+    )
+}
+
 /// Builds an undefined member error (`E1006`).
 pub fn undefined_member(
     file_id: FileId,
@@ -527,4 +581,55 @@ pub fn not_sendable(file_id: FileId, span: Span, message: impl Into<String>) -> 
     Diagnostic::error(message)
         .with_code(SemaErrorCode::NotSendable.as_str())
         .with_primary_span(file_id, span)
+}
+
+/// Builds an `unsafe`-required error (`E4001`) for an unsafe FFI, pointer, or union operation.
+pub fn unsafe_required(file_id: FileId, span: Span, operation: &str) -> Diagnostic {
+    Diagnostic::error(format!("{} requires an `unsafe` block", operation))
+        .with_code(SemaErrorCode::UnsafeRequired.as_str())
+        .with_primary_label(file_id, span, "unsafe operation outside `unsafe` block")
+        .with_hint("Wrap this operation in `unsafe { ... }`.")
+}
+
+/// Builds a non-FFI-safe type error (`E4002`) for `extern`, `VaList`, variadic, or `#[repr(union)]` boundaries.
+pub fn not_ffi_safe(file_id: FileId, span: Span, ty_name: &str, reason: &str) -> Diagnostic {
+    Diagnostic::error(format!("Type `{}` is not FFI-safe: {}", ty_name, reason))
+        .with_code(SemaErrorCode::NotFfiSafe.as_str())
+        .with_primary_label(file_id, span, "not FFI-safe")
+}
+
+/// Builds a capturing-closure-in-FFI-callback error (`E4003`).
+pub fn closure_in_ffi_callback(
+    file_id: FileId,
+    span: Span,
+    message: impl Into<String>,
+) -> Diagnostic {
+    Diagnostic::error(message)
+        .with_code(SemaErrorCode::ClosureInFfiCallback.as_str())
+        .with_primary_label(file_id, span, "capturing closure cannot cross C ABI")
+        .with_hint(
+            "Pass a non-capturing function or arrow, and thread state through `rawptr` using `FFI.intoRaw` / `FFI.borrowRaw`.",
+        )
+}
+
+/// Builds an invalid `extern`, ABI, `VaList`, or attribute error (`E4004`).
+pub fn invalid_extern_or_attribute(
+    file_id: FileId,
+    span: Span,
+    message: impl Into<String>,
+) -> Diagnostic {
+    Diagnostic::error(message)
+        .with_code(SemaErrorCode::InvalidExternOrAttribute.as_str())
+        .with_primary_span(file_id, span)
+}
+
+/// Builds a `CString` lifetime or `c"..."` literal safety error (`E4005`).
+pub fn cstring_safety_violation(
+    file_id: FileId,
+    span: Span,
+    message: impl Into<String>,
+) -> Diagnostic {
+    Diagnostic::error(message)
+        .with_code(SemaErrorCode::CStringSafetyViolation.as_str())
+        .with_primary_label(file_id, span, "dangling or invalid C string pointer")
 }

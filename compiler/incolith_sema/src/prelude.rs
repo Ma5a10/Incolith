@@ -121,6 +121,29 @@ pub struct PreludeSymbols {
     pub console_log: SymbolId,
 
     pub panic: SymbolId,
+
+    pub cstring: SymbolId,
+    pub cstring_ty: TyId,
+    pub cstring_as_ptr: SymbolId,
+
+    pub va_list: SymbolId,
+    pub va_list_ty: TyId,
+    pub va_list_next: SymbolId,
+    pub va_list_next_t: SymbolId,
+
+    pub string_to_cstring: SymbolId,
+    pub string_from_cstring: SymbolId,
+
+    pub ffi_module: ModuleId,
+    pub ffi_type: SymbolId,
+    pub ffi_object: SymbolId,
+    pub ffi_into_raw: SymbolId,
+    pub ffi_borrow_raw: SymbolId,
+    pub ffi_from_raw: SymbolId,
+    pub c_char: SymbolId,
+    pub c_int: SymbolId,
+    pub c_long: SymbolId,
+    pub c_ulong: SymbolId,
 }
 
 impl PreludeSymbols {
@@ -1192,6 +1215,94 @@ impl PreludeSymbols {
             channel_recv_ret_ty,
         );
 
+        // ---------------------------------------------------------------------
+        // 10. CString, VaList, string.toCString(), and static string.fromCString()
+        // ---------------------------------------------------------------------
+        let const_u8_ptr_ty = types.intern_pointer(types.u8(), true);
+
+        let cstring_member_scope =
+            symbols.create_scope(ScopeKind::Type(SymbolId::DUMMY), Some(prelude_scope));
+        let cstring = symbols
+            .declare(
+                prelude_scope,
+                builtin_symbol(
+                    "CString",
+                    SymbolKind::Struct {
+                        type_params: Vec::new(),
+                        member_scope: cstring_member_scope,
+                        implements: Vec::new(),
+                        constructor: None,
+                        fields: Vec::new(),
+                    },
+                ),
+            )
+            .expect("Prelude `CString` must not collide");
+        symbols.scope_mut(cstring_member_scope).kind = ScopeKind::Type(cstring);
+        let cstring_ty = types.intern_named(cstring, Vec::new());
+        symbols.get_mut(cstring).ty = Some(cstring_ty);
+        let cstring_as_ptr = declare_builtin_method(
+            symbols,
+            types,
+            cstring,
+            cstring_member_scope,
+            "asPtr",
+            &[],
+            const_u8_ptr_ty,
+        );
+
+        let va_list_member_scope =
+            symbols.create_scope(ScopeKind::Type(SymbolId::DUMMY), Some(prelude_scope));
+        let va_list = symbols
+            .declare(
+                prelude_scope,
+                builtin_symbol(
+                    "VaList",
+                    SymbolKind::Struct {
+                        type_params: Vec::new(),
+                        member_scope: va_list_member_scope,
+                        implements: Vec::new(),
+                        constructor: None,
+                        fields: Vec::new(),
+                    },
+                ),
+            )
+            .expect("Prelude `VaList` must not collide");
+        symbols.scope_mut(va_list_member_scope).kind = ScopeKind::Type(va_list);
+        let va_list_ty = types.intern_named(va_list, Vec::new());
+        symbols.get_mut(va_list).ty = Some(va_list_ty);
+        let (va_list_next_t, va_list_next_t_ty) =
+            declare_builtin_type_param(symbols, types, va_list, "T", 0);
+        let va_list_next = declare_builtin_generic_method(
+            symbols,
+            types,
+            va_list,
+            va_list_member_scope,
+            "next",
+            vec![va_list_next_t],
+            &[],
+            va_list_next_t_ty,
+            false,
+        );
+
+        let string_to_cstring = declare_builtin_method(
+            symbols,
+            types,
+            string_type_sym,
+            string_member_scope,
+            "toCString",
+            &[],
+            cstring_ty,
+        );
+        let string_from_cstring = declare_builtin_static_method(
+            symbols,
+            types,
+            string_type_sym,
+            string_member_scope,
+            "fromCString",
+            &[("ptr", FnParamTy::required(const_u8_ptr_ty))],
+            types.string(),
+        );
+
         Self {
             object,
             object_ty,
@@ -1281,7 +1392,154 @@ impl PreludeSymbols {
             console_write,
             console_log,
             panic,
+            cstring,
+            cstring_ty,
+            cstring_as_ptr,
+            va_list,
+            va_list_ty,
+            va_list_next,
+            va_list_next_t,
+            string_to_cstring,
+            string_from_cstring,
+            ffi_module: ModuleId::DUMMY,
+            ffi_type: SymbolId::DUMMY,
+            ffi_object: SymbolId::DUMMY,
+            ffi_into_raw: SymbolId::DUMMY,
+            ffi_borrow_raw: SymbolId::DUMMY,
+            ffi_from_raw: SymbolId::DUMMY,
+            c_char: SymbolId::DUMMY,
+            c_int: SymbolId::DUMMY,
+            c_long: SymbolId::DUMMY,
+            c_ulong: SymbolId::DUMMY,
         }
+    }
+
+    /// Populates the built-in `"incolith:ffi"` virtual module (`FFI` and `c_*` aliases).
+    pub(crate) fn register_ffi_virtual_module(
+        &mut self,
+        symbols: &mut SymbolTable,
+        types: &mut TypeInterner,
+        ffi_mod_id: ModuleId,
+        ffi_export_scope: ScopeId,
+        options: crate::SemaOptions,
+    ) -> Vec<(&'static str, SymbolId)> {
+        let prelude_scope = symbols.prelude_scope();
+        let ffi_member_scope =
+            symbols.create_scope(ScopeKind::Type(SymbolId::DUMMY), Some(prelude_scope));
+        let ffi_type = symbols.declare_unbound(
+            Symbol::new(
+                "FFI",
+                SymbolKind::Class {
+                    type_params: Vec::new(),
+                    member_scope: ffi_member_scope,
+                    base_class: Some(self.object_ty),
+                    implements: Vec::new(),
+                    constructor: None,
+                },
+                ffi_mod_id,
+                FileId::DUMMY,
+                Span::DUMMY,
+                Visibility::Public,
+            )
+            .with_builtin(true),
+        );
+        symbols.scope_mut(ffi_member_scope).kind = ScopeKind::Type(ffi_type);
+        let ffi_ty = types.intern_named(ffi_type, Vec::new());
+        symbols.get_mut(ffi_type).ty = Some(ffi_ty);
+
+        let rawptr_ty = types.rawptr();
+        let (into_t, into_t_ty) = declare_builtin_type_param(symbols, types, ffi_type, "T", 0);
+        let ffi_into_raw = declare_builtin_generic_method(
+            symbols,
+            types,
+            ffi_type,
+            ffi_member_scope,
+            "intoRaw",
+            vec![into_t],
+            &[("obj", FnParamTy::required(into_t_ty))],
+            rawptr_ty,
+            false,
+        );
+        let (borrow_t, borrow_t_ty) = declare_builtin_type_param(symbols, types, ffi_type, "T", 0);
+        let ffi_borrow_raw = declare_builtin_generic_method(
+            symbols,
+            types,
+            ffi_type,
+            ffi_member_scope,
+            "borrowRaw",
+            vec![borrow_t],
+            &[("ptr", FnParamTy::required(rawptr_ty))],
+            borrow_t_ty,
+            false,
+        );
+        let (from_t, from_t_ty) = declare_builtin_type_param(symbols, types, ffi_type, "T", 0);
+        let ffi_from_raw = declare_builtin_generic_method(
+            symbols,
+            types,
+            ffi_type,
+            ffi_member_scope,
+            "fromRaw",
+            vec![from_t],
+            &[("ptr", FnParamTy::required(rawptr_ty))],
+            from_t_ty,
+            false,
+        );
+
+        let ffi_object = symbols.declare_unbound(
+            Symbol::new(
+                "FFI",
+                SymbolKind::Variable {
+                    binding: BindingKind::Const,
+                    is_global: true,
+                },
+                ffi_mod_id,
+                FileId::DUMMY,
+                Span::DUMMY,
+                Visibility::Public,
+            )
+            .with_exported(true)
+            .with_builtin(true)
+            .with_ty(ffi_ty),
+        );
+
+        let c_char_prim = if options.c_char_signed {
+            PrimitiveTy::I8
+        } else {
+            PrimitiveTy::U8
+        };
+        let c_char_ty = types.primitive(c_char_prim);
+        let c_int_ty = types.primitive(PrimitiveTy::I32);
+        let c_long_ty = types.primitive(options.target_abi.c_long_primitive());
+        let c_ulong_ty = types.primitive(options.target_abi.c_ulong_primitive());
+
+        let c_char = declare_ffi_alias(symbols, ffi_mod_id, "c_char", c_char_ty);
+        let c_int = declare_ffi_alias(symbols, ffi_mod_id, "c_int", c_int_ty);
+        let c_long = declare_ffi_alias(symbols, ffi_mod_id, "c_long", c_long_ty);
+        let c_ulong = declare_ffi_alias(symbols, ffi_mod_id, "c_ulong", c_ulong_ty);
+
+        let exports = vec![
+            ("FFI", ffi_object),
+            ("c_char", c_char),
+            ("c_int", c_int),
+            ("c_long", c_long),
+            ("c_ulong", c_ulong),
+        ];
+        for &(name, sym) in &exports {
+            let _ = symbols.bind_existing(ffi_export_scope, name, sym);
+        }
+
+        self.ffi_module = ffi_mod_id;
+        self.ffi_type = ffi_type;
+        self.ffi_object = ffi_object;
+        self.ffi_into_raw = ffi_into_raw;
+        self.ffi_borrow_raw = ffi_borrow_raw;
+        self.ffi_from_raw = ffi_from_raw;
+        self.c_char = c_char;
+        self.c_int = c_int;
+        self.c_long = c_long;
+        self.c_ulong = c_ulong;
+
+        exports
     }
 
     /// Constructs the normalized [`TyId`] for `Option<inner>` (canonical form of `T?`).
@@ -1633,6 +1891,58 @@ fn declare_builtin_async_method(
         params,
         ret,
         true,
+    )
+}
+
+/// Declares a built-in static method on `owner` inside `member_scope`.
+fn declare_builtin_static_method(
+    symbols: &mut SymbolTable,
+    types: &mut TypeInterner,
+    owner: SymbolId,
+    member_scope: ScopeId,
+    name: &str,
+    params: &[(&str, FnParamTy)],
+    ret: TyId,
+) -> SymbolId {
+    let id = declare_builtin_generic_method(
+        symbols,
+        types,
+        owner,
+        member_scope,
+        name,
+        Vec::new(),
+        params,
+        ret,
+        false,
+    );
+    if let SymbolKind::Method { is_static, .. } = &mut symbols.get_mut(id).kind {
+        *is_static = true;
+    }
+    id
+}
+
+/// Declares a platform-dependent C compatibility `type` alias inside `"incolith:ffi"`.
+fn declare_ffi_alias(
+    symbols: &mut SymbolTable,
+    ffi_mod_id: ModuleId,
+    name: &str,
+    target_ty: TyId,
+) -> SymbolId {
+    symbols.declare_unbound(
+        Symbol::new(
+            name,
+            SymbolKind::TypeAlias {
+                type_params: Vec::new(),
+                target: Some(target_ty),
+            },
+            ffi_mod_id,
+            FileId::DUMMY,
+            Span::DUMMY,
+            Visibility::Public,
+        )
+        .with_exported(true)
+        .with_builtin(true)
+        .with_ty(target_ty),
     )
 }
 

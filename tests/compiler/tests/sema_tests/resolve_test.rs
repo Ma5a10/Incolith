@@ -521,7 +521,7 @@ function badGeneric(p: Pair<int>, q: Plain<double>): void {}
     assert!(has_error_code(&out, SemaErrorCode::GenericArgumentError));
 }
 
-/// Verifies local `export` symbol resolution (`E5003` on missing) while skipping cross-module `import`/re-exports.
+/// Verifies local `export` symbol resolution (`E5003` on missing) and `E5001` on unresolved external modules.
 #[test]
 fn test_resolve_local_exports_and_skip_imports() {
     let src = r#"
@@ -545,8 +545,19 @@ export { localFn, LOCAL_VAL as PUB_VAL, MissingSym };
         .iter()
         .filter(|d| d.code == Some(SemaErrorCode::UnresolvedImportExport.as_str()))
         .count();
+    let mod_not_found_count = out
+        .diagnostics()
+        .iter()
+        .filter(|d| d.code == Some(SemaErrorCode::ModuleNotFound.as_str()))
+        .count();
     assert_eq!(unres_count, 1, "diagnostics: {:?}", out.diagnostics());
-    assert_eq!(out.diagnostics().len(), 1);
+    assert_eq!(
+        mod_not_found_count,
+        2,
+        "diagnostics: {:?}",
+        out.diagnostics()
+    );
+    assert_eq!(out.diagnostics().len(), 3);
 }
 
 /// Verifies `usize`/`isize` enum discriminant range checks respect the configured `PointerWidth`.

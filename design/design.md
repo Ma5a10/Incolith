@@ -614,8 +614,12 @@ console.log(`Modified: ${val}`) // 100
 
 * **ファイル＝モジュール**: 各 `.inh` ファイルが独立したスコープ（モジュール境界）を持つ。
 * **`namespace` の完全排除**: TypeScriptの `namespace` キーワードはサポートせず、構文と名前空間解決をシンプルに保つ。
-* **`export` による公開**: 他ファイルから利用したい型（`class`, `struct`, `interface`）や関数・定数に `export` を付与。
-* **`import` による参照**: 相対パスやモジュール名指定で必要なシンボルのみをインポート。
+* **`export` による公開**: 他ファイルから利用したい型（`class`, `struct`, `interface`, `enum`, `type`）や関数・定数・変数に `export` を付与。宣言公開のほか、名前付きエクスポート `export { A, B as C }`（インポート済みシンボルの再エクスポート含む）、直接再エクスポート `export { A, B as C } from "./other"`、`export default expr`（1 モジュール最大 1 個）をサポートする。
+  - `export default` が単一識別子で型・関数・クラス・enum・変数を直接指す場合、その元シンボル自体を `default` としてリンクする（`import MyClass from "./m"; new MyClass()` 等が可能）。それ以外の式は公開 `const` 値シンボルとして扱う。
+* **`import` による参照**: 名前付き `import { A, B as C } from "./math"`、名前空間 `import * as Math from "./math"`（値・型注釈・構造体生成・`new`・静的メンバ・`enum` バリアント・パターン照合すべてで利用可能）、デフォルト併用 `import DefaultItem, { A } from "./item"`、副作用インポート `import "./init"` をサポートする。
+* **インポートバインディングの不変性**: ES Modules 準拠で、他モジュールからインポートした `export let` 変数はインポート側では読み取り専用ライブバインディングとし、直接再代入・可変参照 `&x`・値型変更メソッド呼び出しはコンパイルエラーとする（変更は定義元モジュールの関数経由で行う）。参照型 `class` インスタンスのフィールド変更は許可する。
+* **公開シグネチャ内の非 `export` 型**: TypeScript / ES Modules 方式に従い、非 `export`（モジュール内限定）の型を `export` 宣言の引数・戻り値・公開フィールド等のシグネチャに含めることは許可する。
+* **循環インポートの禁止**: 自己インポートを含むすべての循環インポートは、トポロジカルな解析・初期化順を確定するためコンパイルエラー（`E5002`）とする。
 
 ```typescript
 // math.inh

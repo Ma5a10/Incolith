@@ -1788,6 +1788,28 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                     }
                 })
                 .filter(|&id| matches!(self.symbols.get(id).kind, SymbolKind::EnumVariant { .. })),
+            [ns_ident, enum_ident, var_ident] => self
+                .symbols
+                .lookup(self.state.current_scope, ns_ident.as_str())
+                .and_then(|ns_sym| {
+                    if let SymbolKind::ModuleNamespace { export_scope, .. } =
+                        self.symbols.get(ns_sym).kind
+                    {
+                        self.module.set_span_symbol(ns_ident.span, ns_sym);
+                        self.symbols.lookup_local(export_scope, enum_ident.as_str())
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|e_sym| {
+                    if matches!(self.symbols.get(e_sym).kind, SymbolKind::Enum { .. }) {
+                        self.module.set_span_symbol(enum_ident.span, e_sym);
+                        self.symbols.lookup_member(e_sym, var_ident.as_str())
+                    } else {
+                        None
+                    }
+                })
+                .filter(|&id| matches!(self.symbols.get(id).kind, SymbolKind::EnumVariant { .. })),
             _ => None,
         };
 
@@ -1909,17 +1931,34 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         unwrapped: TyId,
         seen_bindings: &mut HashSet<String>,
     ) -> MatPat {
-        let target_sym = if struct_name.parts.len() == 1 {
-            let ident = &struct_name.parts[0];
-            self.symbols
+        let target_sym = match struct_name.parts.as_slice() {
+            [ident] => self
+                .symbols
                 .lookup(self.state.current_scope, ident.as_str())
                 .inspect(|&sym_id| {
                     self.module.set_span_symbol(ident.span, sym_id);
                     self.module
                         .set_resolution(pattern.id, Resolution::Symbol(sym_id));
+                }),
+            [ns_ident, type_ident] => self
+                .symbols
+                .lookup(self.state.current_scope, ns_ident.as_str())
+                .and_then(|ns_sym| {
+                    if let SymbolKind::ModuleNamespace { export_scope, .. } =
+                        self.symbols.get(ns_sym).kind
+                    {
+                        self.module.set_span_symbol(ns_ident.span, ns_sym);
+                        self.symbols.lookup_local(export_scope, type_ident.as_str())
+                    } else {
+                        None
+                    }
                 })
-        } else {
-            None
+                .inspect(|&sym_id| {
+                    self.module.set_span_symbol(type_ident.span, sym_id);
+                    self.module
+                        .set_resolution(pattern.id, Resolution::Symbol(sym_id));
+                }),
+            _ => None,
         };
 
         let Some(sym_id) = target_sym else {

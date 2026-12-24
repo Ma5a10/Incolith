@@ -10,9 +10,9 @@
 use std::collections::{HashMap, HashSet};
 
 use incolith_ast::{
-    AccessorKind, BindingTarget, Block, ClassMember, Decl, DeclKind, ExportKind, Expr, ForInit,
-    ForIterationKind, ForStmt, NodeId, Parameter, Program, SourceElement, Span, Stmt, StmtKind,
-    StructMember, VarModifier, VariableDecl, VariableStmt,
+    AccessorKind, BindingTarget, Block, ClassMember, Decl, DeclKind, ExportKind, Expr, ExprKind,
+    ForInit, ForIterationKind, ForStmt, NodeId, Parameter, Program, SourceElement, Span, Stmt,
+    StmtKind, StructMember, VarModifier, VariableDecl, VariableStmt,
 };
 use incolith_diag::{DiagnosticBag, FileId};
 
@@ -23,7 +23,7 @@ use crate::flow::{
     FlowEnv, FlowTarget,
 };
 use crate::infer::InferContext;
-use crate::model::{CaptureInfo, ModuleSema, SemanticModel};
+use crate::model::{CaptureInfo, ModuleSema, Resolution, SemanticModel, StructRepr};
 use crate::pattern::{collect_target_binding_names, collect_target_binding_spans, BindingMode};
 use crate::prelude::PreludeSymbols;
 use crate::resolve::{resolve_type_in_scope, OwnerTypeCtx, ResolvedModule};
@@ -190,6 +190,8 @@ pub(crate) fn check_module<'ast>(
     resolved: &ResolvedModule<'ast>,
     options: SemaOptions,
 ) {
+    let global_const_int_values = model.const_int_values().clone();
+    let struct_reprs = model.struct_reprs().clone();
     let Some((types, symbols, prelude, module)) = model.split_mut_with_module(module_id) else {
         return;
     };
@@ -202,6 +204,8 @@ pub(crate) fn check_module<'ast>(
         module,
         diagnostics,
         const_exprs: &resolved.const_exprs,
+        global_const_int_values,
+        struct_reprs,
         options,
         file_id,
         root_scope,
@@ -233,6 +237,8 @@ pub(crate) struct Pass3Checker<'a, 'ast> {
     pub(crate) module: &'a mut ModuleSema,
     pub(crate) diagnostics: &'a mut DiagnosticBag,
     pub(crate) const_exprs: &'a HashMap<SymbolId, &'ast Expr>,
+    pub(crate) global_const_int_values: HashMap<SymbolId, i128>,
+    pub(crate) struct_reprs: HashMap<SymbolId, StructRepr>,
     pub(crate) options: SemaOptions,
     pub(crate) file_id: FileId,
     pub(crate) root_scope: ScopeId,
@@ -654,7 +660,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                         _ => {}
                     },
                     ExportKind::Default(expr) => {
-                        self.synth_expr(expr);
+                        self.check_default_export(expr);
                     }
                     ExportKind::Named { .. } => {}
                 },
@@ -674,6 +680,75 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
 
         // 4. Verify explicit `implements` conformance and `class` override contracts.
         self.check_type_contracts(program, collected);
+    }
+
+    /// Checks an `export default expr` statement and registers its linked or synthetic default symbol.
+    fn check_default_export(&mut self, expr: &'ast Expr) {
+        let inner = crate::check_expr::unwrap_parens(expr);
+        if let ExprKind::Ident(ident) = &inner.kind {
+            if let Some(sym_id) = self.symbols.lookup(self.root_scope, ident.as_str()) {
+                let kind = self.symbols.get(sym_id).kind.clone();
+                if !matches!(kind, SymbolKind::ModuleNamespace { .. }) {
+                    self.module.set_span_symbol(ident.span, sym_id);
+                    self.module
+                        .set_resolution(inner.id, Resolution::Symbol(sym_id));
+                    match kind {
+                        SymbolKind::Variable { .. } | SymbolKind::ExternVar { .. } => {
+                            let ty = self.ensure_var_or_field_typed(sym_id, ident.span);
+                            self.record_node_type(inner.id, ty);
+                            if expr.id != inner.id {
+                                self.record_node_type(expr.id, ty);
+                            }
+                        }
+                        SymbolKind::Function { .. } => {
+                            self.ensure_fn_return_resolved(sym_id, ident.span);
+                            let ty = self
+                                .symbols
+                                .get(sym_id)
+                                .ty
+                                .unwrap_or_else(|| self.types.error());
+                            self.record_node_type(inner.id, ty);
+                            if expr.id != inner.id {
+                                self.record_node_type(expr.id, ty);
+                            }
+                        }
+                        _ => {
+                            if let Some(ty) = self.symbols.get(sym_id).ty {
+                                self.record_node_type(inner.id, ty);
+                                if expr.id != inner.id {
+                                    self.record_node_type(expr.id, ty);
+                                }
+                            }
+                        }
+                    }
+                    if self.module.default_export().is_none() {
+                        self.module.set_default_export(sym_id);
+                    }
+                    return;
+                }
+            }
+        }
+
+        let ty = self.synth_expr(expr);
+        if self.module.default_export().is_none() {
+            let def_sym = self.symbols.declare_unbound(
+                Symbol::new(
+                    "default",
+                    SymbolKind::Variable {
+                        binding: BindingKind::Const,
+                        is_global: true,
+                    },
+                    self.module.module_id,
+                    self.file_id,
+                    expr.span,
+                    Visibility::Public,
+                )
+                .with_exported(true)
+                .with_ty(ty),
+            );
+            self.state.infer.track_symbol(def_sym);
+            self.module.set_default_export(def_sym);
+        }
     }
 
     /// Returns the enclosing nominal `struct` or `class` [`SymbolId`] for member visibility checks.
@@ -706,6 +781,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             self.module,
             self.diagnostics,
             self.const_exprs,
+            &self.global_const_int_values,
             self.options,
             self.file_id,
             self.root_scope,
