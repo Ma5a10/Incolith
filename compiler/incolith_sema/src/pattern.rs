@@ -1099,6 +1099,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                     body,
                     span,
                 } => {
+                    self.module.record_scope_span(*span, arm_scope);
                     let mut seen = HashSet::new();
                     let mat_pat = self.check_match_pattern(pattern, scrutinee_ty, &mut seen);
                     if !self.types.is_error(scrutinee_ty)
@@ -1129,6 +1130,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                     }
                 }
                 SwitchCase::Default { body, span } => {
+                    self.module.record_scope_span(*span, arm_scope);
                     if !self.types.is_error(scrutinee_ty)
                         && !is_useful(
                             self.types,
@@ -1221,6 +1223,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                     body,
                     span,
                 } => {
+                    self.module.record_scope_span(*span, arm_scope);
                     let mut seen = HashSet::new();
                     let mat_pat = self.check_match_pattern(pattern, scrutinee_ty, &mut seen);
                     if !self.types.is_error(scrutinee_ty)
@@ -1252,6 +1255,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                     }
                 }
                 SwitchExprArm::Default { body, span } => {
+                    self.module.record_scope_span(*span, arm_scope);
                     if !self.types.is_error(scrutinee_ty)
                         && !is_useful(
                             self.types,
@@ -1387,7 +1391,12 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                     Some(VarModifier::Let) => BindingKind::Let,
                     Some(VarModifier::Const) | None => BindingKind::Const,
                 };
-                self.declare_match_binding(name, resolved, binding_kind, seen_bindings);
+                if let Some(sym_id) =
+                    self.declare_match_binding(name, resolved, binding_kind, seen_bindings)
+                {
+                    self.module
+                        .set_resolution(pattern.id, Resolution::Symbol(sym_id));
+                }
                 MatPat::Wild
             }
             PatternKind::Variant {
@@ -2433,7 +2442,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         ty: TyId,
         binding: BindingKind,
         seen_bindings: &mut HashSet<String>,
-    ) {
+    ) -> Option<SymbolId> {
         if !seen_bindings.insert(ident.as_str().to_string()) {
             self.diagnostics.push(diagnostic::duplicate_definition(
                 self.file_id,
@@ -2442,7 +2451,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 self.file_id,
                 ident.span,
             ));
-            return;
+            return None;
         }
         let sym = Symbol::new(
             ident.as_str(),
@@ -2460,6 +2469,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             Ok(sym_id) => {
                 self.module.set_span_symbol(ident.span, sym_id);
                 self.state.infer.track_symbol(sym_id);
+                Some(sym_id)
             }
             Err(err) => {
                 let prev = self.symbols.get(err.existing);
@@ -2470,6 +2480,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                     prev.file_id,
                     prev.span,
                 ));
+                None
             }
         }
     }

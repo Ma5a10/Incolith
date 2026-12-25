@@ -274,6 +274,10 @@ impl<'a> Collector<'a> {
         let body_scope = self
             .symbols
             .create_scope(ScopeKind::Function(fn_id), Some(tp_scope));
+        self.module.record_scope_span(func.span, body_scope);
+        if let Some(body) = &func.body {
+            self.module.record_scope_span(body.span, body_scope);
+        }
         let params = self.collect_parameter_list(body_scope, &func.params, None);
 
         if let SymbolKind::Function {
@@ -319,6 +323,7 @@ impl<'a> Collector<'a> {
 
         let (tp_scope, type_params) =
             self.collect_type_params(struct_id, self.root_scope, st.type_parameters.as_ref());
+        self.module.record_scope_span(st.span, tp_scope);
         self.symbols.scope_mut(dummy_member_scope).kind = ScopeKind::Type(struct_id);
         self.symbols.scope_mut(dummy_member_scope).parent = Some(tp_scope);
 
@@ -427,6 +432,8 @@ impl<'a> Collector<'a> {
         let body_scope = self
             .symbols
             .create_scope(ScopeKind::Function(m_id), Some(m_tp_scope));
+        self.module.record_scope_span(method.span, body_scope);
+        self.module.record_scope_span(method.body.span, body_scope);
         let params = self.collect_parameter_list(body_scope, &method.params, None);
 
         if let SymbolKind::Method {
@@ -484,6 +491,7 @@ impl<'a> Collector<'a> {
 
         let (tp_scope, type_params) =
             self.collect_type_params(class_id, self.root_scope, cls.type_parameters.as_ref());
+        self.module.record_scope_span(cls.span, tp_scope);
         self.symbols.scope_mut(dummy_member_scope).kind = ScopeKind::Type(class_id);
         self.symbols.scope_mut(dummy_member_scope).parent = Some(tp_scope);
 
@@ -561,6 +569,8 @@ impl<'a> Collector<'a> {
                         let body_scope = self
                             .symbols
                             .create_scope(ScopeKind::Function(m_id), Some(m_tp_scope));
+                        self.module.record_scope_span(method.span, body_scope);
+                        self.module.record_scope_span(method.body.span, body_scope);
                         let params = self.collect_parameter_list(body_scope, &method.params, None);
                         if let SymbolKind::Method {
                             type_params: tp_out,
@@ -650,6 +660,8 @@ impl<'a> Collector<'a> {
         let body_scope = self
             .symbols
             .create_scope(ScopeKind::Function(ctor_id), Some(owner_tp_scope));
+        self.module.record_scope_span(ctor.span, body_scope);
+        self.module.record_scope_span(ctor.body.span, body_scope);
         let params = self.collect_parameter_list(
             body_scope,
             &ctor.params,
@@ -712,6 +724,8 @@ impl<'a> Collector<'a> {
                 let body_scope = self
                     .symbols
                     .create_scope(ScopeKind::Function(func_id), Some(owner_tp_scope));
+                self.module.record_scope_span(gs.span, body_scope);
+                self.module.record_scope_span(gs.body.span, body_scope);
                 let params = self.collect_parameter_list(body_scope, &gs.params, None);
                 if let SymbolKind::AccessorFunc {
                     params: p_out,
@@ -766,6 +780,7 @@ impl<'a> Collector<'a> {
 
         let (tp_scope, type_params) =
             self.collect_type_params(iface_id, self.root_scope, iface.type_parameters.as_ref());
+        self.module.record_scope_span(iface.span, tp_scope);
         self.symbols.scope_mut(dummy_member_scope).kind = ScopeKind::Type(iface_id);
         self.symbols.scope_mut(dummy_member_scope).parent = Some(tp_scope);
 
@@ -880,6 +895,7 @@ impl<'a> Collector<'a> {
 
         let (tp_scope, type_params) =
             self.collect_type_params(enum_id, self.root_scope, en.type_parameters.as_ref());
+        self.module.record_scope_span(en.span, tp_scope);
         self.symbols.scope_mut(dummy_member_scope).kind = ScopeKind::Type(enum_id);
         self.symbols.scope_mut(dummy_member_scope).parent = Some(tp_scope);
 

@@ -6005,7 +6005,8 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                     self.synth_unclassified_object_member(member);
                 }
             }
-            self.diagnostics.push(diagnostic::invalid_cast_or_operator(
+            self.diagnostics.push(diagnostic::error(
+                crate::SemaErrorCode::InvalidObjectOrDictLiteral,
                 self.file_id,
                 expr.span,
                 "Cannot mix anonymous struct members and dictionary keys/spreads in the same object literal",
@@ -6327,6 +6328,8 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         let fn_scope = self
             .symbols
             .create_scope(ScopeKind::Function(SymbolId::DUMMY), Some(saved_scope));
+        self.module.record_scope_span(method.span, fn_scope);
+        self.module.record_scope_span(method.body.span, fn_scope);
 
         let mut fn_params = Vec::with_capacity(
             method.params.params.len() + usize::from(method.params.rest.is_some()),
@@ -7202,6 +7205,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         let arrow_scope = self
             .symbols
             .create_scope(ScopeKind::Function(SymbolId::DUMMY), Some(saved_scope));
+        self.module.record_scope_span(expr.span, arrow_scope);
         let in_struct_method = self
             .state
             .owner_type
@@ -7733,6 +7737,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         let block_scope = self
             .symbols
             .create_scope(ScopeKind::Block, Some(saved_scope));
+        self.module.record_scope_span(block.span, block_scope);
         self.state.current_scope = block_scope;
 
         let mut result_ty = self.types.void();

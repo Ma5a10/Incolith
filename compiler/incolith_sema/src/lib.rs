@@ -17,6 +17,7 @@ pub mod model;
 pub mod module;
 pub mod pattern;
 pub mod prelude;
+pub mod query;
 pub mod resolve;
 pub mod subtype;
 pub mod symbol;
@@ -34,6 +35,12 @@ pub use model::{
 };
 pub use module::{InMemoryModuleResolver, ModuleResolver, NullModuleResolver, ResolvedModule};
 pub use prelude::PreludeSymbols;
+pub use query::{
+    completions_at, find_symbols_by_name, format_symbol_signature, goto_definition_at, hover_at,
+    inspect_symbol, member_completions_for_type, module_exported_symbols, CompletionItem,
+    CompletionItemKind, DefinitionTarget, HoverInfo, MemberSummary, SymbolInspection,
+    SymbolKindTag, VariantSummary,
+};
 pub use symbol::{
     BindingKind, DuplicateBindingError, ModuleId, Scope, ScopeId, ScopeKind, Symbol, SymbolId,
     SymbolKind, SymbolTable, Visibility,

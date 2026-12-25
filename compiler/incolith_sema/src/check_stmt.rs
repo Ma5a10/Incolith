@@ -1444,6 +1444,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             let child = self
                 .symbols
                 .create_scope(ScopeKind::Block, Some(saved_scope));
+            self.module.record_scope_span(block.span, child);
             self.state.current_scope = child;
         }
         for stmt in &block.statements {
@@ -1549,6 +1550,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                     let loop_scope = self
                         .symbols
                         .create_scope(ScopeKind::Loop, Some(saved_scope));
+                    self.module.record_scope_span(stmt.span, loop_scope);
                     self.state.current_scope = loop_scope;
 
                     if let Some(for_init) = init {
@@ -1644,6 +1646,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                     let loop_scope = self
                         .symbols
                         .create_scope(ScopeKind::Loop, Some(saved_scope));
+                    self.module.record_scope_span(stmt.span, loop_scope);
                     self.state.current_scope = loop_scope;
 
                     self.bind_destructuring_target(target, elem_ty, BindingMode::local(*modifier));

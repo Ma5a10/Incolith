@@ -1629,10 +1629,10 @@ fn lookup_instance_member_with_self(
         Ty::Tuple(_) | Ty::AnonymousStruct { .. } | Ty::Function(_) => {
             lookup_object_fallback_member(symbols, prelude, name)
         }
+        Ty::IntLiteral(_) => lookup_object_fallback_member(symbols, prelude, name),
         Ty::Pointer { .. }
         | Ty::Reference { .. }
         | Ty::SelfType
-        | Ty::IntLiteral(_)
         | Ty::TypeVar(_)
         | Ty::Error => None,
     }

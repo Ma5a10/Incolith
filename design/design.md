@@ -560,8 +560,8 @@ extern "C" {
 
 // 2. defer による低レベルメモリ解放
 function processBuffer(): Result<void, string> {
-    let buf = malloc(1024)
-    defer free(buf) // スコープを抜ける際に必ず実行される
+    let buf = unsafe { malloc(1024) }
+    defer unsafe { free(buf) } // スコープを抜ける際に必ず実行される
 
     // 早期リターンやエラーが発生しても buf は確実に解放される
     return Ok(())
@@ -587,11 +587,11 @@ function readFileSafely() {
 
 // 4. Reference (&T / &const T) and Raw Pointer (*T / *const T) operations
 function increment(target: &int) {
-    target += 1
+    *target += 1
 }
 
 function printValue(target: &const int) {
-    console.log(`Value: ${target}`)
+    console.log(`Value: ${*target}`)
 }
 
 let val: int = 42

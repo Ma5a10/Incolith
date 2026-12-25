@@ -124,6 +124,7 @@ pub struct PreludeSymbols {
 
     pub cstring: SymbolId,
     pub cstring_ty: TyId,
+    pub cstring_length: SymbolId,
     pub cstring_as_ptr: SymbolId,
 
     pub va_list: SymbolId,
@@ -144,6 +145,8 @@ pub struct PreludeSymbols {
     pub c_int: SymbolId,
     pub c_long: SymbolId,
     pub c_ulong: SymbolId,
+
+    pub core_module: ModuleId,
 }
 
 impl PreludeSymbols {
@@ -1240,6 +1243,13 @@ impl PreludeSymbols {
         symbols.scope_mut(cstring_member_scope).kind = ScopeKind::Type(cstring);
         let cstring_ty = types.intern_named(cstring, Vec::new());
         symbols.get_mut(cstring).ty = Some(cstring_ty);
+        let cstring_length = declare_builtin_readonly_field(
+            symbols,
+            cstring,
+            cstring_member_scope,
+            "length",
+            types.usize(),
+        );
         let cstring_as_ptr = declare_builtin_method(
             symbols,
             types,
@@ -1394,6 +1404,7 @@ impl PreludeSymbols {
             panic,
             cstring,
             cstring_ty,
+            cstring_length,
             cstring_as_ptr,
             va_list,
             va_list_ty,
@@ -1411,7 +1422,33 @@ impl PreludeSymbols {
             c_int: SymbolId::DUMMY,
             c_long: SymbolId::DUMMY,
             c_ulong: SymbolId::DUMMY,
+            core_module: ModuleId::DUMMY,
         }
+    }
+
+    /// Populates the built-in `"incolith_core"` virtual module with every Prelude binding.
+    ///
+    /// Entries are sorted by name and reuse the exact same [`SymbolId`]s as the Prelude scope so
+    /// explicit imports from `"incolith_core"` share type identity with implicit Prelude symbols.
+    pub(crate) fn register_core_virtual_module(
+        &mut self,
+        symbols: &mut SymbolTable,
+        core_mod_id: ModuleId,
+        core_export_scope: ScopeId,
+    ) -> Vec<(String, SymbolId)> {
+        let prelude_scope = symbols.prelude_scope();
+        let mut exports: Vec<(String, SymbolId)> = symbols
+            .scope(prelude_scope)
+            .bindings()
+            .iter()
+            .map(|(name, &sym)| (name.clone(), sym))
+            .collect();
+        exports.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, sym) in &exports {
+            let _ = symbols.bind_existing(core_export_scope, name.clone(), *sym);
+        }
+        self.core_module = core_mod_id;
+        exports
     }
 
     /// Populates the built-in `"incolith:ffi"` virtual module (`FFI` and `c_*` aliases).

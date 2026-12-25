@@ -1788,6 +1788,8 @@ impl<'a, 'b> Resolver<'a, 'b> {
                 };
 
                 let disc_val = if let Some(expr) = value {
+                    let tag_ty = self.types.primitive(tag_prim);
+                    self.record_const_expr_types(expr, tag_ty);
                     match self.eval_const_int(expr) {
                         Ok(v) => Some(v),
                         Err(ConstEvalError::LimitExceeded) => {
@@ -2329,7 +2331,10 @@ impl<'a, 'b> Resolver<'a, 'b> {
                             Some(*n)
                         }
                     }
-                    ArraySize::Expr(expr) => match self.eval_const_int(expr) {
+                    ArraySize::Expr(expr) => {
+                        let size_ty = self.types.usize();
+                        self.record_const_expr_types(expr, size_ty);
+                        match self.eval_const_int(expr) {
                         Ok(val) if val >= 1 => match u64::try_from(val) {
                             Ok(len) => Some(len),
                             Err(_) => {
@@ -2389,6 +2394,7 @@ impl<'a, 'b> Resolver<'a, 'b> {
                             ));
                             None
                         }
+                    }
                     },
                 };
                 let id = match resolved_len {
@@ -3219,6 +3225,28 @@ impl<'a, 'b> Resolver<'a, 'b> {
             0,
             self.options.max_recursion_depth,
         )
+    }
+
+    /// Records semantic types (and identifier resolutions) for AST nodes inside a constant integer expression.
+    fn record_const_expr_types(&mut self, expr: &Expr, ty: TyId) {
+        self.module.set_node_type(expr.id, ty);
+        match &expr.kind {
+            ExprKind::Ident(ident) => {
+                if let Some(sym_id) = self.symbols.lookup(self.root_scope, ident.as_str()) {
+                    self.module
+                        .set_resolution(expr.id, Resolution::Symbol(sym_id));
+                    self.module.set_span_symbol(ident.span, sym_id);
+                }
+            }
+            ExprKind::Parenthesized(inner) | ExprKind::UnaryPrefix { target: inner, .. } => {
+                self.record_const_expr_types(inner, ty);
+            }
+            ExprKind::Binary { left, right, .. } => {
+                self.record_const_expr_types(left, ty);
+                self.record_const_expr_types(right, ty);
+            }
+            _ => {}
+        }
     }
 
     // -------------------------------------------------------------------------

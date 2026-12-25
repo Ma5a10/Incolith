@@ -83,6 +83,7 @@ pub struct ModuleSema {
     default_export: Option<SymbolId>,
     imports: Vec<ModuleId>,
     imported_bindings: HashSet<SymbolId>,
+    scope_spans: Vec<(Span, ScopeId)>,
 }
 
 impl ModuleSema {
@@ -111,6 +112,7 @@ impl ModuleSema {
             default_export: None,
             imports: Vec::new(),
             imported_bindings: HashSet::new(),
+            scope_spans: Vec::new(),
         }
     }
 
@@ -317,6 +319,39 @@ impl ModuleSema {
     pub fn mark_imported_binding(&mut self, sym: SymbolId) {
         self.imported_bindings.insert(sym);
     }
+
+    /// Records a source byte span covered by lexical or type scope `scope`.
+    #[inline]
+    pub fn record_scope_span(&mut self, span: Span, scope: ScopeId) {
+        if !span.is_dummy() && !scope.is_dummy() {
+            self.scope_spans.push((span, scope));
+        }
+    }
+
+    /// Returns all recorded `(Span, ScopeId)` pairs in this module.
+    #[inline]
+    pub fn scope_spans(&self) -> &[(Span, ScopeId)] {
+        &self.scope_spans
+    }
+
+    /// Returns the innermost [`ScopeId`] enclosing byte `offset`, falling back to `root_scope`.
+    ///
+    /// When multiple spans share the smallest length covering `offset`, the most recently
+    /// recorded scope wins so inner blocks and switch arms take precedence.
+    pub fn innermost_scope_at(&self, offset: usize) -> ScopeId {
+        let mut best: Option<(usize, ScopeId)> = None;
+        for &(span, scope) in &self.scope_spans {
+            if span.start <= offset && offset <= span.end {
+                let len = span.len();
+                match best {
+                    None => best = Some((len, scope)),
+                    Some((best_len, _)) if len <= best_len => best = Some((len, scope)),
+                    _ => {}
+                }
+            }
+        }
+        best.map(|(_, s)| s).unwrap_or(self.root_scope)
+    }
 }
 
 /// Memory layout metadata recorded for a `struct` declaration from `#[repr(...)]` attributes.
@@ -414,6 +449,19 @@ impl SemanticModel {
         if let Some(ffi_mod) = model.module_mut(ffi_mod_id) {
             for (name, sym) in ffi_exports {
                 ffi_mod.insert_export(name, sym);
+            }
+        }
+
+        let core_mod_id = model.register_builtin_module("incolith_core", "incolith_core");
+        let core_export_scope = model.module(core_mod_id).unwrap().export_scope();
+        let core_exports = model.prelude.register_core_virtual_module(
+            &mut model.symbols,
+            core_mod_id,
+            core_export_scope,
+        );
+        if let Some(core_mod) = model.module_mut(core_mod_id) {
+            for (name, sym) in core_exports {
+                core_mod.insert_export(name, sym);
             }
         }
 

@@ -232,6 +232,7 @@ getterSetter:
 	)? block;
 
 classElementName: Identifier | PrivateIdentifier;
+memberPropertyName: classElementName | Delete;
 
 // ============================================================================= Interface
 // Declaration (Structural Typing)
@@ -650,9 +651,9 @@ singleExpression:
 	| singleExpression OptionalChain? OpenBracket expressionSequence CloseBracket #
 		MemberIndexExpression
 	// Optional Chaining: obj?.prop, obj?.#privateProp
-	| singleExpression OptionalChain classElementName # OptionalChainExpression
+	| singleExpression OptionalChain memberPropertyName # OptionalChainExpression
 	// Member Dot Access: obj.prop, obj.#privateProp
-	| singleExpression Dot classElementName # MemberDotExpression
+	| singleExpression Dot memberPropertyName # MemberDotExpression
 	// Function Call: f(x, y)
 	| singleExpression OpenParen argumentList? CloseParen # CallExpression
 	// Generic Function Call: f<int, string>(x, y)

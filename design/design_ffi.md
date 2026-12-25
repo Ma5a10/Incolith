@@ -168,6 +168,8 @@ C の API（例: `qsort` や OS イベントリスナー）に関数ポインタ
     3. **`FFI.fromRaw<T>(ptr: rawptr): T` (`unsafe`)**: C 側での利用完了時に呼び出し、預けていた所有権を Incolith の ORC 管理下へ回収する（戻り値の変数がスコープを抜けた時点で参照カウントが `-1` され解放される）。
 
 ```typescript
+import { FFI } from "incolith:ffi"
+
 extern "C" {
     // qsort(void *base, size_t nel, size_t width, int (*compar)(const void *, const void *))
     function qsort(
@@ -577,8 +579,9 @@ class SafeSqliteDb implements Disposable {
 }
 
 // 利用側: using スコープを抜けると自動で dispose() が呼ばれ、DBハンドルが閉じられる
-function execute() {
+function execute(): Result<void, int> {
     using db = try SafeSqliteDb.open("test.db")
     // データベース操作...
+    return Ok(())
 }
 ```

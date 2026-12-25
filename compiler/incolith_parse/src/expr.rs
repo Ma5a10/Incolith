@@ -460,7 +460,7 @@ impl<'a> Parser<'a> {
     fn parse_member_property(&mut self) -> ParseResult<MemberProperty> {
         let tok = self.current();
         match tok.kind {
-            TokenKind::Identifier => {
+            TokenKind::Identifier | TokenKind::Delete => {
                 self.bump();
                 Ok(MemberProperty::Ident(Ident::new(
                     self.slice(tok.span),

@@ -515,11 +515,11 @@ function main(): int {
 
     for (code, bad_src) in [
         (
-            SemaErrorCode::InvalidCastOrOperator,
+            SemaErrorCode::InvalidObjectOrDictLiteral,
             r#"function f() { let bad = { x: 1, "y": 2 }; }"#,
         ),
         (
-            SemaErrorCode::InvalidCastOrOperator,
+            SemaErrorCode::InvalidObjectOrDictLiteral,
             r#"function f() { let a = { x: 1 }; let b = { "y": 2 }; let c = { ...a, ...b }; }"#,
         ),
         (
